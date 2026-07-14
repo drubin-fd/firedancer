@@ -3,10 +3,11 @@
 #include "fd_ssarchive.h"
 
 #include "../../../third_party/picohttpparser/picohttpparser.h"
-#include "../../../waltz/openssl/fd_openssl_tile.h"
-#include "../../../waltz/openssl/fd_openssl.h"
+/* OpenSSL removed — native fd_tls + fd_tlsrec used */
 #include "../../../util/log/fd_log.h"
+#include "../../../util/fd_util.h"
 #include "../../../waltz/http/fd_http.h"
+#include "../../../ballet/ed25519/fd_x25519.h"
 
 FD_STATIC_ASSERT( FD_HASH_FOOTPRINT==32UL, resolved_hash_sz );
 
@@ -16,9 +17,421 @@ FD_STATIC_ASSERT( FD_HASH_FOOTPRINT==32UL, resolved_hash_sz );
 #include <stdlib.h>
 
 #include <sys/socket.h>
+#include <sys/random.h>
 #include <netinet/in.h>
 
 _Bool fd_sshttp_fuzz = 0;
+
+/* Native TLS helpers *************************************************/
+
+static void *
+fd_sshttp_tls_rand( void * ctx, void * buf, ulong bufsz ) {
+  (void)ctx;
+  if( FD_UNLIKELY( (long)bufsz != getrandom( buf, bufsz, 0 ) ) ) return NULL;
+  return buf;
+}
+
+static void
+fd_sshttp_tls_sign( void *  ctx,
+                    uchar   sig[ static 64 ],
+                    uchar const payload[ static 130 ] ) {
+  /* Client-only — no client certificate needed.  This should never be
+     called since we don't offer client auth. */
+  (void)ctx; (void)sig; (void)payload;
+  FD_LOG_ERR(( "unexpected TLS sign request" ));
+}
+
+/* Certificate verification callback invoked during TLS handshake.
+   Extracts the certificate chain from the TLS Certificate message,
+   verifies signatures, CA trust, and hostname. */
+
+static int
+fd_sshttp_cert_verify_cb( void *        ctx,
+                          uchar const * cert_chain,
+                          ulong         cert_chain_sz,
+                          void const *  handshake ) {
+  (void)handshake;
+  fd_sshttp_t * http = (fd_sshttp_t *)ctx;
+
+  if( !http->ca_store_loaded ) return 0;  /* no CA store → skip validation */
+
+  /* Walk the TLS Certificate message to extract individual DER certs.
+     Format: opaque certificate_request_context<0..255>
+             CertificateEntry certificate_list<0..2^24-1>
+     Each CertificateEntry: opaque cert_data<1..2^24-1>; Extension extensions<0..2^16-1>; */
+
+  uchar const * p   = cert_chain;
+  uchar const * end = cert_chain + cert_chain_sz;
+
+  /* Skip certificate_request_context */
+  if( FD_UNLIKELY( p >= end ) ) return -1;
+  uchar ctx_len = *p++;
+  if( FD_UNLIKELY( p + ctx_len > end ) ) return -1;
+  p += ctx_len;
+
+  /* Read certificate_list length (3 bytes) */
+  if( FD_UNLIKELY( p + 3 > end ) ) return -1;
+  ulong list_len = ( (ulong)p[0] << 16 ) | ( (ulong)p[1] << 8 ) | (ulong)p[2];
+  p += 3;
+  if( FD_UNLIKELY( p + list_len > end ) ) return -1;
+  uchar const * list_end = p + list_len;
+
+  /* Extract individual DER certificates */
+  uchar const * chain_der[ FD_X509_CHAIN_MAX ];
+  ulong         chain_der_sz[ FD_X509_CHAIN_MAX ];
+  ulong         chain_cnt = 0;
+
+  while( p < list_end && chain_cnt < FD_X509_CHAIN_MAX ) {
+    /* cert_data length (3 bytes) */
+    if( FD_UNLIKELY( p + 3 > list_end ) ) return -1;
+    ulong cert_len = ( (ulong)p[0] << 16 ) | ( (ulong)p[1] << 8 ) | (ulong)p[2];
+    p += 3;
+    if( FD_UNLIKELY( p + cert_len > list_end ) ) return -1;
+
+    chain_der[ chain_cnt ]    = p;
+    chain_der_sz[ chain_cnt ] = cert_len;
+    chain_cnt++;
+    p += cert_len;
+
+    /* Skip extensions (2-byte length prefix) */
+    if( FD_UNLIKELY( p + 2 > list_end ) ) return -1;
+    ushort ext_len = (ushort)( ( (ushort)p[0] << 8 ) | (ushort)p[1] );
+    p += 2;
+    if( FD_UNLIKELY( p + ext_len > list_end ) ) return -1;
+    p += ext_len;
+  }
+
+  if( FD_UNLIKELY( chain_cnt == 0 ) ) return -1;
+
+  /* Verify the chain against the CA store */
+  ulong hostname_len = http->hostname ? strlen( http->hostname ) : 0;
+  int err = fd_x509_verify_chain( chain_der, chain_der_sz, chain_cnt,
+                                  &http->ca_store, http->hostname, hostname_len );
+  if( FD_UNLIKELY( err ) ) {
+    FD_LOG_WARNING(( "Certificate chain verification failed (err=%d) for %s", err,
+                     http->hostname ? http->hostname : "(unknown)" ));
+  }
+  return err;
+}
+
+/* Initialize fd_tls_t for client-only TCP TLS 1.3 */
+static void
+fd_sshttp_tls_init( fd_tls_t * tls, fd_sshttp_t * http ) {
+  fd_memset( tls, 0, sizeof(fd_tls_t) );
+
+  /* Random */
+  tls->rand.ctx = NULL;
+  tls->rand.rand_fn = fd_sshttp_tls_rand;
+
+  /* Sign (dummy — client only, no client cert) */
+  tls->sign.ctx = NULL;
+  tls->sign.sign_fn = fd_sshttp_tls_sign;
+
+  /* Generate X25519 ephemeral key pair */
+  fd_sshttp_tls_rand( NULL, tls->key_share_private, 32UL );
+  fd_x25519_public( tls->key_share_public, tls->key_share_private );
+
+  /* ALPN: http/1.1 */
+  static uchar const alpn[] = { 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
+  fd_memcpy( tls->alpn, alpn, sizeof(alpn) );
+  tls->alpn_sz = sizeof(alpn);
+
+  /* TCP mode (not QUIC) */
+  tls->quic = 0;
+
+  /* Certificate verification */
+  tls->cert_verify_fn  = fd_sshttp_cert_verify_cb;
+  tls->cert_verify_ctx = http;
+}
+
+static int
+http_init_tls( fd_sshttp_t * http ) {
+  /* Copy template and set hostname for SNI */
+  fd_memcpy( &http->tls_conn, &(fd_tlsrec_conn_t){0}, sizeof(fd_tlsrec_conn_t) );
+
+  /* Set SNI */
+  ulong hostname_len = strlen( http->hostname );
+  if( FD_UNLIKELY( hostname_len >= sizeof(http->tls.server_name) ) ) {
+    FD_LOG_WARNING(( "hostname too long for SNI: %s", http->hostname ));
+    return -1;
+  }
+  fd_memcpy( http->tls.server_name, http->hostname, hostname_len );
+  http->tls.server_name[ hostname_len ] = '\0';
+  http->tls.server_name_len = (ushort)hostname_len;
+
+  /* Re-generate ephemeral X25519 key pair for each connection */
+  fd_sshttp_tls_rand( NULL, http->tls.key_share_private, 32UL );
+  fd_x25519_public( http->tls.key_share_public, http->tls.key_share_private );
+
+  /* Initialize record layer connection */
+  fd_tlsrec_conn_init( &http->tls_conn, &http->tls, 0 /* is_client */ );
+  http->tls_initialized = 1;
+
+  /* Clear buffers */
+  http->tls_app_buf_off = 0UL;
+  http->tls_app_buf_sz  = 0UL;
+  http->tls_tx_buf_off  = 0UL;
+  http->tls_tx_buf_sz   = 0UL;
+
+  return 0;
+}
+
+/* Flush any pending TLS output data to the TCP socket.
+   Returns 1 if all data was sent (or no data pending), 0 if EAGAIN. */
+static int
+http_flush_tls_tx( fd_sshttp_t * http ) {
+  while( http->tls_tx_buf_sz > http->tls_tx_buf_off ) {
+    ulong remain = http->tls_tx_buf_sz - http->tls_tx_buf_off;
+    long sent = sendto( http->sockfd, http->tls_tx_buf + http->tls_tx_buf_off,
+                        remain, MSG_NOSIGNAL, NULL, 0 );
+    if( sent < 0 && errno == EAGAIN ) return 0;
+    if( sent < 0 ) return -1;
+    http->tls_tx_buf_off += (ulong)sent;
+  }
+  http->tls_tx_buf_off = 0UL;
+  http->tls_tx_buf_sz  = 0UL;
+  return 1;
+}
+
+static int
+http_connect_tls( fd_sshttp_t * http,
+                  long          now ) {
+  if( FD_UNLIKELY( now>http->deadline ) ) {
+    FD_LOG_WARNING(( "deadline exceeded during TLS connect to " FD_IP4_ADDR_FMT ":%hu",
+                      FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    fd_sshttp_cancel( http );
+    return FD_SSHTTP_ADVANCE_ERROR;
+  }
+
+  /* First, try to flush any pending outgoing data (e.g. ClientHello
+     from a previous call where sendto returned EAGAIN because the
+     TCP connect was still in progress). */
+  {
+    int flush = http_flush_tls_tx( http );
+    FD_LOG_INFO(( "http_connect_tls: flush=%d pending_sz=%lu",
+                  flush, http->tls_tx_buf_sz - http->tls_tx_buf_off ));
+    if( flush < 0 ) {
+      fd_sshttp_cancel( http );
+      return FD_SSHTTP_ADVANCE_ERROR;
+    }
+    if( !flush ) return FD_SSHTTP_ADVANCE_AGAIN;  /* still EAGAIN */
+  }
+
+  /* Read any available TCP data from the socket */
+  uchar tcp_rx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
+  long tcp_rx_sz = recvfrom( http->sockfd, tcp_rx_buf, sizeof(tcp_rx_buf), 0, NULL, NULL );
+  FD_LOG_INFO(( "http_connect_tls: recvfrom=%ld tls_state=%u pending_tx=%lu",
+                tcp_rx_sz, (uint)http->tls_conn.hs.base.state,
+                http->tls_tx_buf_sz - http->tls_tx_buf_off ));
+  if( tcp_rx_sz < 0 && errno != EAGAIN ) {
+    FD_LOG_WARNING(( "recvfrom() failed (%d-%s) during TLS connect to " FD_IP4_ADDR_FMT ":%hu",
+                     errno, fd_io_strerror( errno ),
+                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    fd_sshttp_cancel( http );
+    return FD_SSHTTP_ADVANCE_ERROR;
+  }
+  if( tcp_rx_sz < 0 ) tcp_rx_sz = 0;
+
+  /* Feed data through fd_tlsrec */
+  fd_tlsrec_slice_t tcp_rx_slice[1];
+  fd_tlsrec_slice_init( tcp_rx_slice, tcp_rx_buf, (ulong)tcp_rx_sz );
+
+  uchar tcp_tx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
+  ulong tcp_tx_sz = sizeof(tcp_tx_buf);
+  uchar app_rx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
+  ulong app_rx_sz = sizeof(app_rx_buf);
+
+  int rc = fd_tlsrec_conn_rx( &http->tls_conn, tcp_rx_sz ? tcp_rx_slice : NULL,
+                              tcp_tx_buf, &tcp_tx_sz,
+                              app_rx_buf, &app_rx_sz );
+  if( FD_UNLIKELY( rc != FD_TLSREC_SUCCESS ) ) {
+    FD_LOG_WARNING(( "fd_tlsrec handshake failed (%d-%s) to " FD_IP4_ADDR_FMT ":%hu",
+                     rc, fd_tlsrec_strerror( rc ),
+                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    fd_sshttp_cancel( http );
+    return FD_SSHTTP_ADVANCE_ERROR;
+  }
+
+  /* Send any outgoing TLS data.  If sendto returns EAGAIN (TCP connect
+     still in progress), buffer it for retry on next call. */
+  if( tcp_tx_sz > 0 ) {
+    long sent = sendto( http->sockfd, tcp_tx_buf, tcp_tx_sz, MSG_NOSIGNAL, NULL, 0 );
+    if( sent < 0 && errno == EAGAIN ) {
+      /* Buffer the data for retry */
+      fd_memcpy( http->tls_tx_buf, tcp_tx_buf, tcp_tx_sz );
+      http->tls_tx_buf_off = 0UL;
+      http->tls_tx_buf_sz  = tcp_tx_sz;
+    } else if( sent < 0 ) {
+      fd_sshttp_cancel( http );
+      return FD_SSHTTP_ADVANCE_ERROR;
+    } else if( (ulong)sent < tcp_tx_sz ) {
+      /* Partial send — buffer the remainder */
+      ulong remain = tcp_tx_sz - (ulong)sent;
+      fd_memcpy( http->tls_tx_buf, tcp_tx_buf + sent, remain );
+      http->tls_tx_buf_off = 0UL;
+      http->tls_tx_buf_sz  = remain;
+    }
+  }
+
+  /* Check if handshake is done */
+  if( fd_tlsrec_conn_is_ready( &http->tls_conn ) ) {
+    /* Buffer any early app data (e.g. NewSessionTicket might arrive
+       mixed with handshake completion) */
+    if( app_rx_sz > 0 ) {
+      ulong copy = fd_ulong_min( app_rx_sz, sizeof(http->tls_app_buf) );
+      fd_memcpy( http->tls_app_buf, app_rx_buf, copy );
+      http->tls_app_buf_off = 0UL;
+      http->tls_app_buf_sz  = copy;
+    }
+
+    http->state    = FD_SSHTTP_STATE_REQ;
+    http->deadline = now + FD_SSHTTP_DEADLINE_NANOS;
+    return FD_SSHTTP_ADVANCE_AGAIN;
+  }
+
+  if( fd_tlsrec_conn_is_failed( &http->tls_conn ) ) {
+    FD_LOG_WARNING(( "TLS handshake failed to " FD_IP4_ADDR_FMT ":%hu",
+                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    fd_sshttp_cancel( http );
+    return FD_SSHTTP_ADVANCE_ERROR;
+  }
+
+  return FD_SSHTTP_ADVANCE_AGAIN;
+}
+
+static long
+http_send_tls( fd_sshttp_t * http,
+               void *        buf,
+               ulong         bufsz ) {
+  /* Flush any pending data first */
+  int flush = http_flush_tls_tx( http );
+  if( flush < 0 ) return FD_SSHTTP_ADVANCE_ERROR;
+  if( !flush ) return FD_SSHTTP_ADVANCE_AGAIN;
+
+  fd_tlsrec_slice_t app_tx[1];
+  fd_tlsrec_slice_init( app_tx, buf, bufsz );
+
+  uchar tcp_tx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
+  ulong tcp_tx_sz = sizeof(tcp_tx_buf);
+
+  int rc = fd_tlsrec_conn_tx( &http->tls_conn, tcp_tx_buf, &tcp_tx_sz, app_tx );
+  if( FD_UNLIKELY( rc != FD_TLSREC_SUCCESS ) ) {
+    FD_LOG_WARNING(( "fd_tlsrec_conn_tx failed (%d-%s)", rc, fd_tlsrec_strerror( rc ) ));
+    return FD_SSHTTP_ADVANCE_ERROR;
+  }
+
+  /* Send encrypted data to socket */
+  if( tcp_tx_sz > 0 ) {
+    long sent = sendto( http->sockfd, tcp_tx_buf, tcp_tx_sz, MSG_NOSIGNAL, NULL, 0 );
+    if( sent < 0 && errno == EAGAIN ) {
+      /* Buffer for retry */
+      fd_memcpy( http->tls_tx_buf, tcp_tx_buf, tcp_tx_sz );
+      http->tls_tx_buf_off = 0UL;
+      http->tls_tx_buf_sz  = tcp_tx_sz;
+      return FD_SSHTTP_ADVANCE_AGAIN;
+    }
+    if( FD_UNLIKELY( sent < 0 ) ) {
+      FD_LOG_WARNING(( "sendto() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+      return FD_SSHTTP_ADVANCE_ERROR;
+    }
+    if( (ulong)sent < tcp_tx_sz ) {
+      ulong remain = tcp_tx_sz - (ulong)sent;
+      fd_memcpy( http->tls_tx_buf, tcp_tx_buf + sent, remain );
+      http->tls_tx_buf_off = 0UL;
+      http->tls_tx_buf_sz  = remain;
+    }
+  }
+
+  /* Return how many app bytes were consumed */
+  return (long)( bufsz - fd_tlsrec_slice_sz( app_tx ) );
+}
+
+static long
+http_recv_tls( fd_sshttp_t * http,
+               void *        buf,
+               ulong         bufsz ) {
+  /* First, drain any buffered decrypted data from previous calls */
+  if( http->tls_app_buf_sz > http->tls_app_buf_off ) {
+    ulong avail = http->tls_app_buf_sz - http->tls_app_buf_off;
+    ulong copy  = fd_ulong_min( avail, bufsz );
+    fd_memcpy( buf, http->tls_app_buf + http->tls_app_buf_off, copy );
+    http->tls_app_buf_off += copy;
+    if( http->tls_app_buf_off >= http->tls_app_buf_sz ) {
+      http->tls_app_buf_off = 0UL;
+      http->tls_app_buf_sz  = 0UL;
+    }
+    return (long)copy;
+  }
+
+  /* Read encrypted TCP data from socket */
+  uchar tcp_rx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
+  long tcp_rx_sz = recvfrom( http->sockfd, tcp_rx_buf, sizeof(tcp_rx_buf), 0, NULL, NULL );
+  if( tcp_rx_sz < 0 && errno == EAGAIN ) return FD_SSHTTP_ADVANCE_AGAIN;
+  if( tcp_rx_sz < 0 ) {
+    FD_LOG_WARNING(( "recvfrom() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
+    return FD_SSHTTP_ADVANCE_ERROR;
+  }
+  if( tcp_rx_sz == 0 ) return FD_SSHTTP_ADVANCE_AGAIN;
+
+  /* Decrypt through fd_tlsrec */
+  fd_tlsrec_slice_t tcp_rx_slice[1];
+  fd_tlsrec_slice_init( tcp_rx_slice, tcp_rx_buf, (ulong)tcp_rx_sz );
+
+  uchar tcp_tx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
+  ulong tcp_tx_sz = sizeof(tcp_tx_buf);
+  uchar app_rx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
+  ulong app_rx_sz = sizeof(app_rx_buf);
+
+  int rc = fd_tlsrec_conn_rx( &http->tls_conn, tcp_rx_slice,
+                              tcp_tx_buf, &tcp_tx_sz,
+                              app_rx_buf, &app_rx_sz );
+  if( FD_UNLIKELY( rc != FD_TLSREC_SUCCESS ) ) {
+    FD_LOG_WARNING(( "fd_tlsrec_conn_rx failed (%d-%s)", rc, fd_tlsrec_strerror( rc ) ));
+    return FD_SSHTTP_ADVANCE_ERROR;
+  }
+
+  /* Send any response data (e.g. post-handshake) */
+  if( tcp_tx_sz > 0 ) {
+    long sent = sendto( http->sockfd, tcp_tx_buf, tcp_tx_sz, MSG_NOSIGNAL, NULL, 0 );
+    (void)sent;
+  }
+
+  if( app_rx_sz == 0 ) return FD_SSHTTP_ADVANCE_AGAIN;
+
+  /* Copy as much as the caller wants */
+  ulong copy = fd_ulong_min( app_rx_sz, bufsz );
+  fd_memcpy( buf, app_rx_buf, copy );
+
+  /* Buffer the rest */
+  if( copy < app_rx_sz ) {
+    ulong remain = app_rx_sz - copy;
+    fd_memcpy( http->tls_app_buf, app_rx_buf + copy, remain );
+    http->tls_app_buf_off = 0UL;
+    http->tls_app_buf_sz  = remain;
+  }
+
+  return (long)copy;
+}
+
+static int
+setup_redirect_tls( fd_sshttp_t * http,
+                    long          now ) {
+  fd_sshttp_cancel( http );
+  if( FD_UNLIKELY( fd_sshttp_init( http, http->addr, http->hostname, http->is_https, http->location, http->location_len, ULONG_MAX, now ) ) ) {
+    return FD_SSHTTP_ADVANCE_ERROR;
+  }
+  return FD_SSHTTP_ADVANCE_AGAIN;
+}
+
+static int
+http_shutdown_tls( fd_sshttp_t * http,
+                   long          now ) {
+  (void)now;
+  /* For native TLS we just close the socket — no graceful shutdown
+     needed for the snapshot download use case. */
+  http->state = http->next_state;
+  return FD_SSHTTP_ADVANCE_AGAIN;
+}
 
 FD_FN_CONST ulong
 fd_sshttp_align( void ) {
@@ -55,26 +468,36 @@ fd_sshttp_new( void * shmem ) {
   sshttp->resolved_slot = 0UL;
   fd_memset( sshttp->resolved_hash, 0, FD_HASH_FOOTPRINT );
 
-#if FD_HAS_OPENSSL
-  sshttp->ssl     = NULL;
-  sshttp->ssl_ctx = NULL;
+  /* Initialize native TLS config */
+  sshttp->tls_initialized = 0;
+  sshttp->tls_app_buf_off = 0UL;
+  sshttp->tls_app_buf_sz  = 0UL;
+  fd_sshttp_tls_init( &sshttp->tls, sshttp );
 
+  /* Load CA trust store for certificate chain validation */
+  sshttp->ca_store_loaded = 0;
   if( !fd_sshttp_fuzz ) {
-    SSL_CTX * ssl_ctx = SSL_CTX_new( TLS_client_method() );
-    if( FD_UNLIKELY( !ssl_ctx ) ) {
-      FD_LOG_ERR(( "SSL_CTX_new failed" ));
+    static char const * ca_paths[] = {
+      "/etc/ssl/certs/ca-certificates.crt",  /* Debian/Ubuntu */
+      "/etc/pki/tls/certs/ca-bundle.crt",    /* RHEL/Fedora */
+      "/etc/ssl/cert.pem",                   /* Alpine/macOS */
+      NULL
+    };
+    for( int i = 0; ca_paths[i]; i++ ) {
+      long loaded = fd_x509_ca_store_load( &sshttp->ca_store, ca_paths[i] );
+      if( loaded >= 0 ) {
+        FD_LOG_INFO(( "Loaded %ld CA certificates from %s", loaded, ca_paths[i] ));
+        sshttp->ca_store_loaded = 1;
+        break;
+      }
     }
-
-    if( FD_UNLIKELY( !SSL_CTX_set_min_proto_version( ssl_ctx, TLS1_3_VERSION ) ) ) {
-      FD_LOG_ERR(( "SSL_CTX_set_min_proto_version(ssl_ctx,TLS1_3_VERSION) failed" ));
+    if( !sshttp->ca_store_loaded ) {
+      FD_LOG_WARNING(( "No CA certificate bundle found — TLS certificate "
+                       "chain validation will be skipped" ));
     }
-
-    /* transfering ownership of ssl_ctx by assignment */
-    sshttp->ssl_ctx = ssl_ctx;
-
-    fd_ossl_load_certs( sshttp->ssl_ctx );
   }
-#endif
+
+  /* OpenSSL removed — native TLS initialized above */
 
   FD_COMPILER_MFENCE();
   sshttp->magic = FD_SSHTTP_MAGIC;
@@ -105,42 +528,7 @@ fd_sshttp_join( void * shhttp ) {
   return sshttp;
 }
 
-#if FD_HAS_OPENSSL
-static int
-http_init_ssl( fd_sshttp_t * http ) {
-  FD_TEST( http->hostname );
-  FD_TEST( http->ssl_ctx );
-
-  http->ssl = SSL_new( http->ssl_ctx );
-  if( FD_UNLIKELY( !http->ssl ) ) {
-    FD_LOG_WARNING(( "SSL_new failed for %s", http->hostname ));
-    return -1;
-  }
-
-  static uchar const alpn_protos[] = { 8, 'h', 't', 't', 'p', '/', '1', '.', '1' };
-  int alpn_res = SSL_set_alpn_protos( http->ssl, alpn_protos, sizeof(alpn_protos) );
-  if( FD_UNLIKELY( alpn_res!=0 ) ) {
-    FD_LOG_WARNING(( "SSL_set_alpn_protos failed (%d) for %s", alpn_res, http->hostname ));
-    SSL_free( http->ssl ); http->ssl = NULL;
-    return -1;
-  }
-
-  /* set SNI and hostname verification */
-  long sni_res = SSL_set_tlsext_host_name( http->ssl, http->hostname );
-  if( FD_UNLIKELY( !sni_res ) ) {
-    FD_LOG_WARNING(( "SSL_set_tlsext_host_name failed (%ld) for %s", sni_res, http->hostname ));
-    SSL_free( http->ssl ); http->ssl = NULL;
-    return -1;
-  }
-  int set1_host_res = SSL_set1_host( http->ssl, http->hostname );
-  if( FD_UNLIKELY( !set1_host_res ) ) {
-    FD_LOG_WARNING(( "SSL_set1_host failed (%d) for %s", set1_host_res, http->hostname ));
-    SSL_free( http->ssl ); http->ssl = NULL;
-    return -1;
-  }
-  return 0;
-}
-#endif
+/* http_init_ssl removed — replaced by http_init_tls (native fd_tls) */
 
 int
 fd_sshttp_init( fd_sshttp_t * http,
@@ -157,11 +545,7 @@ fd_sshttp_init( fd_sshttp_t * http,
   http->is_https = is_https;
 
   if( FD_LIKELY( is_https ) ) {
-#if FD_HAS_OPENSSL
-    if( FD_UNLIKELY( http_init_ssl( http ) ) ) return -1;
-#else
-  FD_LOG_ERR(( "cannot make HTTPS connection without OpenSSL" ));
-#endif
+    if( FD_UNLIKELY( http_init_tls( http ) ) ) return -1;
   }
 
   if( hops!=ULONG_MAX ) {
@@ -191,9 +575,6 @@ fd_sshttp_init( fd_sshttp_t * http,
   }
   if( FD_UNLIKELY( !fmt_ok ) ) {
     FD_LOG_WARNING(( "HTTP request too long for %.*s", (int)path_len, path ));
-#if FD_HAS_OPENSSL
-    if( FD_LIKELY( http->ssl ) ) { SSL_free( http->ssl ); http->ssl = NULL; }
-#endif
     return -1;
   }
 
@@ -207,9 +588,6 @@ fd_sshttp_init( fd_sshttp_t * http,
   if( FD_UNLIKELY( -1==http->sockfd ) ) {
     FD_LOG_WARNING(( "socket() failed (%d-%s) for " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
                      FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-#if FD_HAS_OPENSSL
-    if( FD_LIKELY( http->ssl ) ) { SSL_free( http->ssl ); http->ssl = NULL; }
-#endif
     return -1;
   }
 
@@ -226,27 +604,11 @@ fd_sshttp_init( fd_sshttp_t * http,
       if( FD_UNLIKELY( -1==close( http->sockfd ) ) ) FD_LOG_ERR(( "close() failed (%d-%s) for " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
                                                                   FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
       http->sockfd = -1;
-#if FD_HAS_OPENSSL
-      if( FD_LIKELY( http->ssl ) ) { SSL_free( http->ssl ); http->ssl = NULL; }
-#endif
       return -1;
     }
   }
 
   if( FD_LIKELY( is_https ) ) {
-#if FD_HAS_OPENSSL
-    if( FD_UNLIKELY( !fd_openssl_ssl_set_fd( http->ssl, http->sockfd ) ) ) {
-      FD_LOG_WARNING(( "fd_openssl_ssl_set_fd failed for " FD_IP4_ADDR_FMT ":%hu",
-                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-      if( FD_UNLIKELY( -1==close( http->sockfd ) ) ) {
-        FD_LOG_ERR(( "close() failed (%d-%s) for " FD_IP4_ADDR_FMT ":%hu", errno, fd_io_strerror( errno ),
-                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-      }
-      http->sockfd = -1;
-      SSL_free( http->ssl ); http->ssl = NULL;
-      return -1;
-    }
-#endif
     http->state    = FD_SSHTTP_STATE_CONNECT;
     http->deadline = now + FD_SSHTTP_DEADLINE_NANOS;
   } else {
@@ -257,114 +619,6 @@ fd_sshttp_init( fd_sshttp_t * http,
   return 0;
 }
 
-#if FD_HAS_OPENSSL
-static int
-http_connect_ssl( fd_sshttp_t * http,
-                  long          now ) {
-  if( FD_UNLIKELY( now>http->deadline ) ) {
-    FD_LOG_WARNING(( "deadline exceeded during connect to " FD_IP4_ADDR_FMT ":%hu",
-                      FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-    fd_sshttp_cancel( http );
-    return FD_SSHTTP_ADVANCE_ERROR;
-  }
-
-  FD_TEST( http->ssl );
-  int ssl_err = SSL_connect( http->ssl );
-  if( FD_UNLIKELY( ssl_err!=1 ) ) {
-    int ssl_err_code = SSL_get_error( http->ssl, ssl_err );
-    if( FD_UNLIKELY( ssl_err_code!=SSL_ERROR_WANT_READ && ssl_err_code!=SSL_ERROR_WANT_WRITE ) ) {
-      FD_LOG_WARNING(( "SSL_connect failed (%d-%s) to " FD_IP4_ADDR_FMT ":%hu", ssl_err_code, fd_openssl_ssl_strerror( ssl_err_code ),
-                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-      fd_sshttp_cancel( http );
-      return FD_SSHTTP_ADVANCE_ERROR;
-    }
-    /* in progress */
-    return FD_SSHTTP_ADVANCE_AGAIN;
-  }
-
-  http->state    = FD_SSHTTP_STATE_REQ;
-  http->deadline = now + FD_SSHTTP_DEADLINE_NANOS;
-  return FD_SSHTTP_ADVANCE_AGAIN;
-}
-
-static int
-http_shutdown_ssl( fd_sshttp_t * http,
-                   long          now ) {
-  if( FD_UNLIKELY( now>http->deadline ) ) {
-    FD_LOG_WARNING(( "deadline exceeded during shutdown for " FD_IP4_ADDR_FMT ":%hu",
-                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-    fd_sshttp_cancel( http );
-    return FD_SSHTTP_ADVANCE_ERROR;
-  }
-
-  int res = SSL_shutdown( http->ssl );
-  if( FD_LIKELY( res<=0 ) ) {
-    int ssl_err_code = SSL_get_error( http->ssl, res );
-    if( FD_UNLIKELY( ssl_err_code!=SSL_ERROR_WANT_READ && ssl_err_code!=SSL_ERROR_WANT_WRITE && res!=0 ) ) {
-      FD_LOG_WARNING(( "SSL_shutdown failed (%d-%s) for " FD_IP4_ADDR_FMT ":%hu", ssl_err_code, fd_openssl_ssl_strerror( ssl_err_code ),
-                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-      fd_sshttp_cancel( http );
-      return FD_SSHTTP_ADVANCE_ERROR;
-    }
-
-    return FD_SSHTTP_ADVANCE_AGAIN;
-  }
-
-  http->state = http->next_state;
-  return FD_SSHTTP_ADVANCE_AGAIN;
-}
-
-static long
-http_recv_ssl( fd_sshttp_t * http,
-               void *        buf,
-               ulong         bufsz ) {
-  int read_res = SSL_read( http->ssl, buf, (int)bufsz );
-  if( FD_UNLIKELY( read_res<=0 ) ) {
-    int ssl_err = SSL_get_error( http->ssl, read_res );
-
-    if( FD_UNLIKELY( ssl_err!=SSL_ERROR_WANT_READ && ssl_err!=SSL_ERROR_WANT_WRITE ) ) {
-      FD_LOG_WARNING(( "SSL_read failed (%d-%s) from " FD_IP4_ADDR_FMT ":%hu", ssl_err, fd_openssl_ssl_strerror( ssl_err ),
-                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-      return FD_SSHTTP_ADVANCE_ERROR;
-    }
-
-    return FD_SSHTTP_ADVANCE_AGAIN;
-  }
-
-  return (long)read_res;
-}
-
-static long
-http_send_ssl( fd_sshttp_t * http,
-               void *        buf,
-               ulong         bufsz ) {
-  int write_res = SSL_write( http->ssl, buf, (int)bufsz );
-  if( FD_UNLIKELY( write_res<=0 ) ) {
-    int ssl_err = SSL_get_error( http->ssl, write_res );
-
-    if( FD_UNLIKELY( ssl_err!=SSL_ERROR_WANT_READ && ssl_err!=SSL_ERROR_WANT_WRITE ) ) {
-      FD_LOG_WARNING(( "SSL_write failed (%d-%s) to " FD_IP4_ADDR_FMT ":%hu", ssl_err, fd_openssl_ssl_strerror( ssl_err ),
-                       FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-      return FD_SSHTTP_ADVANCE_ERROR;
-    }
-
-    return FD_SSHTTP_ADVANCE_AGAIN;
-  }
-
-  return (long)write_res;
-}
-
-static int
-setup_redirect( fd_sshttp_t * http,
-              long          now ) {
-  fd_sshttp_cancel( http );
-  if( FD_UNLIKELY( fd_sshttp_init( http, http->addr, http->hostname, http->is_https, http->location, http->location_len, ULONG_MAX, now ) ) ) {
-    return FD_SSHTTP_ADVANCE_ERROR;
-  }
-  return FD_SSHTTP_ADVANCE_AGAIN;
-}
-
-#endif
 
 void
 fd_sshttp_cancel( fd_sshttp_t * http ) {
@@ -375,21 +629,21 @@ fd_sshttp_cancel( fd_sshttp_t * http ) {
   }
   http->state = FD_SSHTTP_STATE_INIT;
 
-#if FD_HAS_OPENSSL
-  if( FD_LIKELY( http->ssl ) ) {
-    SSL_free( http->ssl );
-    http->ssl = NULL;
-  }
-#endif
+  /* Clean up native TLS state */
+  http->tls_initialized = 0;
+  http->tls_app_buf_off = 0UL;
+  http->tls_app_buf_sz  = 0UL;
+  http->tls_tx_buf_off  = 0UL;
+  http->tls_tx_buf_sz   = 0UL;
+
 }
 
 static long
 http_send( fd_sshttp_t * http,
            void *        buf,
            ulong         bufsz ) {
-#if FD_HAS_OPENSSL
-  if( FD_LIKELY( http->is_https ) ) return http_send_ssl( http, buf, bufsz );
-#endif
+  if( FD_LIKELY( http->is_https && http->tls_initialized ) )
+    return http_send_tls( http, buf, bufsz );
 
   long sent = sendto( http->sockfd, buf, bufsz, MSG_NOSIGNAL, NULL, 0 );
   if( FD_UNLIKELY( -1==sent && errno==EAGAIN ) ) return FD_SSHTTP_ADVANCE_AGAIN;
@@ -407,9 +661,8 @@ static long
 http_recv( fd_sshttp_t * http,
            void *        buf,
            ulong         bufsz ) {
-#if FD_HAS_OPENSSL
-  if( FD_LIKELY( http->is_https ) ) return http_recv_ssl( http, buf, bufsz );
-#endif
+  if( FD_LIKELY( http->is_https && http->tls_initialized ) )
+    return http_recv_tls( http, buf, bufsz );
 
   long read = recvfrom( http->sockfd, buf, bufsz, 0, NULL, NULL );
   if( FD_UNLIKELY( -1==read && errno==EAGAIN ) ) {
@@ -759,11 +1012,15 @@ fd_sshttp_advance( fd_sshttp_t * http,
   *downloading = 0;
   switch( http->state ) {
     case FD_SSHTTP_STATE_INIT:          return FD_SSHTTP_ADVANCE_AGAIN;
-#if FD_HAS_OPENSSL
-    case FD_SSHTTP_STATE_CONNECT:       return http_connect_ssl( http, now );
-    case FD_SSHTTP_STATE_SHUTTING_DOWN: return http_shutdown_ssl( http, now );
-    case FD_SSHTTP_STATE_REDIRECT:      return setup_redirect( http, now );
-#endif
+    case FD_SSHTTP_STATE_CONNECT:
+      if( http->tls_initialized ) return http_connect_tls( http, now );
+      return FD_SSHTTP_ADVANCE_ERROR;
+    case FD_SSHTTP_STATE_SHUTTING_DOWN:
+      if( http->tls_initialized ) return http_shutdown_tls( http, now );
+      return FD_SSHTTP_ADVANCE_ERROR;
+    case FD_SSHTTP_STATE_REDIRECT:
+      if( http->tls_initialized ) return setup_redirect_tls( http, now );
+      return FD_SSHTTP_ADVANCE_ERROR;
     case FD_SSHTTP_STATE_REQ:           return send_request( http, now );
     case FD_SSHTTP_STATE_RESP:          return read_response( http, data_len, data, now );
     case FD_SSHTTP_STATE_DL:            *downloading = 1; return read_body( http, data_len, data, now );

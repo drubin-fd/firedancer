@@ -3,9 +3,10 @@
 
 #include "fd_sshttp.h"
 
-#if FD_HAS_OPENSSL
-#include <openssl/ssl.h>
-#endif
+#include "../../../waltz/tls/fd_tls.h"
+#include "../../../waltz/tlsrec/fd_tlsrec.h"
+#include "../../../ballet/x509/fd_x509_ca_store.h"
+#include "../../../ballet/x509/fd_x509_verify.h"
 
 #define FD_SSHTTP_MAGIC (0xF17EDA2CE5811900) /* FIREDANCE HTTP V0 */
 
@@ -19,6 +20,12 @@
 #define FD_SSHTTP_STATE_DONE          (7) /* done */
 
 #define FD_SSHTTP_DEADLINE_NANOS (1L*1000L*1000L*1000L) /* 1 second  */
+
+/* FD_SSHTTP_TLS_BUF_SZ is the size of the TCP I/O buffers used when
+   shuttling data between the socket and fd_tlsrec.  Keep small to
+   avoid stack overflow in tile contexts.  The record layer handles
+   reassembly of larger records internally. */
+#define FD_SSHTTP_TLS_BUF_SZ (4096UL)
 
 struct fd_sshttp_private {
   int   state;
@@ -47,10 +54,26 @@ struct fd_sshttp_private {
   ulong resolved_slot;       /* effective slot from redirect filename */
   uchar resolved_hash[ 32 ]; /* binary hash from redirect filename */
 
-#if FD_HAS_OPENSSL
-  SSL_CTX * ssl_ctx;
-  SSL *     ssl;
-#endif
+  /* Native TLS support (fd_tls + fd_tlsrec) */
+  fd_tls_t          tls;
+  fd_tlsrec_conn_t  tls_conn;
+  int               tls_initialized;  /* 1 if tls_conn is active */
+
+  /* CA trust store for certificate chain validation */
+  fd_x509_ca_store_t ca_store;
+  int                ca_store_loaded;  /* 1 if CA certs were loaded */
+
+  /* Decrypted app data buffer — fd_tlsrec may produce more data than
+     the caller consumes in one read call. */
+  uchar tls_app_buf[ FD_SSHTTP_TLS_BUF_SZ ];
+  ulong tls_app_buf_off;   /* read offset */
+  ulong tls_app_buf_sz;    /* valid bytes */
+
+  /* Pending outgoing TLS data — buffered when sendto() returns EAGAIN
+     (e.g. TCP connect still in progress). Retried on next call. */
+  uchar tls_tx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
+  ulong tls_tx_buf_off;    /* send offset */
+  ulong tls_tx_buf_sz;     /* valid bytes */
 
   ulong content_len;
   ulong content_read;

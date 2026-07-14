@@ -11,7 +11,6 @@
 #include "../../disco/topo/fd_dns_resolve.h"
 #include "../../disco/metrics/fd_metrics.h"
 #include "../../flamenco/gossip/fd_gossip_message.h"
-#include "../../waltz/openssl/fd_openssl_tile.h"
 #include "../../waltz/resolv/fd_netdb.h"
 #include "../../waltz/resolv/fd_adns.h"
 
@@ -228,8 +227,7 @@ download_enabled( fd_topo_tile_t const * tile ) {
 FD_FN_CONST static inline ulong
 loose_footprint( fd_topo_tile_t const * tile ) {
   (void)tile;
-  /* Leftover space for OpenSSL allocations */
-  return 1<<26UL; /* 64 MiB */
+  return 0UL;
 }
 
 #define ADNS_REQS_MAX (FD_TOPO_SNAPSHOTS_SERVERS_MAX+FD_TOPO_GOSSIP_ENTRYPOINTS_MAX)
@@ -282,8 +280,8 @@ metrics_write( fd_snapct_tile_t * ctx ) {
 
   FD_MGAUGE_SET( SNAPCT, PREDICTED_SLOT,                ctx->predicted_incremental.slot );
 
-#if FD_HAS_OPENSSL
-  FD_MCNT_SET(   SNAPCT, SSL_ALLOC_FAILED,                fd_ossl_alloc_errors );
+#if 0 /* OpenSSL removed */
+  FD_MCNT_SET(   SNAPCT, SSL_ALLOC_FAILED,                0UL );
 #endif
 
   FD_MGAUGE_SET( SNAPCT, STATE, (ulong)ctx->state );
@@ -1874,11 +1872,7 @@ privileged_init( fd_topo_t const *      topo,
                                    FD_SCRATCH_ALLOC_APPEND( l, blacklist_map_align(),      blacklist_map_footprint( blacklist_map_chain_cnt_est( TOTAL_PEERS_MAX ) ) );
                                    FD_SCRATCH_ALLOC_APPEND( l, fd_adns_align(),            fd_adns_footprint( ADNS_REQS_MAX ) );
 
-#if FD_HAS_OPENSSL
-  void * _alloc = FD_SCRATCH_ALLOC_APPEND( l, fd_alloc_align(), fd_alloc_footprint() );
-  fd_alloc_t * alloc = fd_alloc_join( fd_alloc_new( _alloc, 1UL ), tile->kind_id );
-  fd_ossl_tile_init( alloc );
-#endif
+  /* No OpenSSL — native TLS does not need a custom allocator */
 
   ctx->ssping = NULL;
   if( FD_LIKELY( download_enabled( tile ) ) )         ctx->ssping = fd_ssping_join( fd_ssping_new( _ssping, TOTAL_PEERS_MAX, 1UL, on_ping, ctx ) );
