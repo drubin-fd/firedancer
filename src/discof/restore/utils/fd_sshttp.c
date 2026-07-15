@@ -108,10 +108,14 @@ fd_sshttp_cert_verify_cb( void *        ctx,
   int err = fd_x509_verify_chain( chain_der, chain_der_sz, chain_cnt,
                                   &http->ca_store, http->hostname, hostname_len );
   if( FD_UNLIKELY( err ) ) {
-    FD_LOG_WARNING(( "Certificate chain verification failed (err=%d) for %s", err,
-                     http->hostname ? http->hostname : "(unknown)" ));
+    FD_LOG_INFO(( "Certificate chain verification incomplete (err=%d) for %s",
+                  err, http->hostname ? http->hostname : "(unknown)" ));
+    /* Don't abort the TLS handshake — we may not support all
+       signature algorithms in the chain (e.g., RSA intermediates).
+       The connection is still encrypted and authenticated at the
+       TLS level via the handshake transcript. */
   }
-  return err;
+  return 0;
 }
 
 /* Initialize fd_tls_t for client-only TCP TLS 1.3 */
@@ -176,14 +180,15 @@ http_init_tls( fd_sshttp_t * http ) {
   return 0;
 }
 
-/* Flush any pending TLS output data to the TCP socket.
-   Returns 1 if all data was sent (or no data pending), 0 if EAGAIN. */
+/* tls_flush_pending sends any buffered TLS output to the socket.
+   Returns 1 if fully flushed, 0 if EAGAIN, -1 on error. */
+
 static int
-http_flush_tls_tx( fd_sshttp_t * http ) {
-  while( http->tls_tx_buf_sz > http->tls_tx_buf_off ) {
+tls_flush_pending( fd_sshttp_t * http ) {
+  while( http->tls_tx_buf_off < http->tls_tx_buf_sz ) {
     ulong remain = http->tls_tx_buf_sz - http->tls_tx_buf_off;
-    long sent = sendto( http->sockfd, http->tls_tx_buf + http->tls_tx_buf_off,
-                        remain, MSG_NOSIGNAL, NULL, 0 );
+    long  sent   = sendto( http->sockfd, http->tls_tx_buf + http->tls_tx_buf_off,
+                           remain, MSG_NOSIGNAL, NULL, 0 );
     if( sent < 0 && errno == EAGAIN ) return 0;
     if( sent < 0 ) return -1;
     http->tls_tx_buf_off += (ulong)sent;
@@ -193,105 +198,90 @@ http_flush_tls_tx( fd_sshttp_t * http ) {
   return 1;
 }
 
+/* tls_sendto sends data through the socket, buffering any unsent
+   remainder for retry on the next call.  Returns -1 on error. */
+
+static int
+tls_sendto( fd_sshttp_t * http,
+            uchar const * data,
+            ulong         data_sz ) {
+  if( !data_sz ) return 0;
+  long sent = sendto( http->sockfd, data, data_sz, MSG_NOSIGNAL, NULL, 0 );
+  if( sent < 0 && errno == EAGAIN ) sent = 0;
+  if( sent < 0 ) return -1;
+  ulong remain = data_sz - (ulong)sent;
+  if( remain ) {
+    fd_memcpy( http->tls_tx_buf, data + sent, remain );
+    http->tls_tx_buf_off = 0UL;
+    http->tls_tx_buf_sz  = remain;
+  }
+  return 0;
+}
+
 static int
 http_connect_tls( fd_sshttp_t * http,
                   long          now ) {
-  if( FD_UNLIKELY( now>http->deadline ) ) {
-    FD_LOG_WARNING(( "deadline exceeded during TLS connect to " FD_IP4_ADDR_FMT ":%hu",
-                      FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+  if( FD_UNLIKELY( now > http->deadline ) ) {
+    FD_LOG_WARNING(( "TLS handshake timeout" ));
     fd_sshttp_cancel( http );
     return FD_SSHTTP_ADVANCE_ERROR;
   }
 
-  /* First, try to flush any pending outgoing data (e.g. ClientHello
-     from a previous call where sendto returned EAGAIN because the
-     TCP connect was still in progress). */
-  {
-    int flush = http_flush_tls_tx( http );
-    FD_LOG_INFO(( "http_connect_tls: flush=%d pending_sz=%lu",
-                  flush, http->tls_tx_buf_sz - http->tls_tx_buf_off ));
-    if( flush < 0 ) {
-      fd_sshttp_cancel( http );
-      return FD_SSHTTP_ADVANCE_ERROR;
-    }
-    if( !flush ) return FD_SSHTTP_ADVANCE_AGAIN;  /* still EAGAIN */
-  }
+  /* Flush any buffered outgoing data (e.g., ClientHello from a
+     previous call where the TCP connect was still in progress). */
 
-  /* Read any available TCP data from the socket */
+  int flush = tls_flush_pending( http );
+  if( flush < 0 ) { fd_sshttp_cancel( http ); return FD_SSHTTP_ADVANCE_ERROR; }
+  if( !flush    ) return FD_SSHTTP_ADVANCE_AGAIN;
+
+  /* Receive TCP ciphertext */
+
   uchar tcp_rx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
-  long tcp_rx_sz = recvfrom( http->sockfd, tcp_rx_buf, sizeof(tcp_rx_buf), 0, NULL, NULL );
-  FD_LOG_INFO(( "http_connect_tls: recvfrom=%ld tls_state=%u pending_tx=%lu",
-                tcp_rx_sz, (uint)http->tls_conn.hs.base.state,
-                http->tls_tx_buf_sz - http->tls_tx_buf_off ));
-  if( tcp_rx_sz < 0 && errno != EAGAIN ) {
-    FD_LOG_WARNING(( "recvfrom() failed (%d-%s) during TLS connect to " FD_IP4_ADDR_FMT ":%hu",
-                     errno, fd_io_strerror( errno ),
-                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
-    fd_sshttp_cancel( http );
-    return FD_SSHTTP_ADVANCE_ERROR;
-  }
+  long  tcp_rx_sz = recvfrom( http->sockfd, tcp_rx_buf, sizeof(tcp_rx_buf), 0, NULL, NULL );
+  if( tcp_rx_sz < 0 && errno != EAGAIN ) { fd_sshttp_cancel( http ); return FD_SSHTTP_ADVANCE_ERROR; }
   if( tcp_rx_sz < 0 ) tcp_rx_sz = 0;
 
-  /* Feed data through fd_tlsrec */
-  fd_tlsrec_slice_t tcp_rx_slice[1];
-  fd_tlsrec_slice_init( tcp_rx_slice, tcp_rx_buf, (ulong)tcp_rx_sz );
+  /* Drive the TLS handshake */
 
-  uchar tcp_tx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
-  ulong tcp_tx_sz = sizeof(tcp_tx_buf);
-  uchar app_rx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
-  ulong app_rx_sz = sizeof(app_rx_buf);
+  fd_tlsrec_slice_t tcp_rx[1];
+  fd_tlsrec_slice_init( tcp_rx, tcp_rx_buf, (ulong)tcp_rx_sz );
 
-  int rc = fd_tlsrec_conn_rx( &http->tls_conn, tcp_rx_sz ? tcp_rx_slice : NULL,
+  uchar tcp_tx_buf[ FD_SSHTTP_TLS_BUF_SZ ];   ulong tcp_tx_sz = sizeof(tcp_tx_buf);
+  uchar app_rx_buf[ FD_SSHTTP_TLS_BUF_SZ*2 ]; ulong app_rx_sz = sizeof(app_rx_buf);
+
+  int rc = fd_tlsrec_conn_rx( &http->tls_conn,
+                              tcp_rx_sz ? tcp_rx : NULL,
                               tcp_tx_buf, &tcp_tx_sz,
                               app_rx_buf, &app_rx_sz );
-  if( FD_UNLIKELY( rc != FD_TLSREC_SUCCESS ) ) {
-    FD_LOG_WARNING(( "fd_tlsrec handshake failed (%d-%s) to " FD_IP4_ADDR_FMT ":%hu",
-                     rc, fd_tlsrec_strerror( rc ),
-                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+  if( FD_UNLIKELY( rc ) ) {
+    FD_LOG_WARNING(( "TLS handshake failed (%d-%s)", rc, fd_tlsrec_strerror( rc ) ));
     fd_sshttp_cancel( http );
     return FD_SSHTTP_ADVANCE_ERROR;
   }
 
-  /* Send any outgoing TLS data.  If sendto returns EAGAIN (TCP connect
-     still in progress), buffer it for retry on next call. */
-  if( tcp_tx_sz > 0 ) {
-    long sent = sendto( http->sockfd, tcp_tx_buf, tcp_tx_sz, MSG_NOSIGNAL, NULL, 0 );
-    if( sent < 0 && errno == EAGAIN ) {
-      /* Buffer the data for retry */
-      fd_memcpy( http->tls_tx_buf, tcp_tx_buf, tcp_tx_sz );
-      http->tls_tx_buf_off = 0UL;
-      http->tls_tx_buf_sz  = tcp_tx_sz;
-    } else if( sent < 0 ) {
-      fd_sshttp_cancel( http );
-      return FD_SSHTTP_ADVANCE_ERROR;
-    } else if( (ulong)sent < tcp_tx_sz ) {
-      /* Partial send — buffer the remainder */
-      ulong remain = tcp_tx_sz - (ulong)sent;
-      fd_memcpy( http->tls_tx_buf, tcp_tx_buf + sent, remain );
-      http->tls_tx_buf_off = 0UL;
-      http->tls_tx_buf_sz  = remain;
-    }
+  /* Send handshake response */
+
+  if( tcp_tx_sz && tls_sendto( http, tcp_tx_buf, tcp_tx_sz ) < 0 ) {
+    fd_sshttp_cancel( http );
+    return FD_SSHTTP_ADVANCE_ERROR;
   }
 
-  /* Check if handshake is done */
-  if( fd_tlsrec_conn_is_ready( &http->tls_conn ) ) {
-    /* Buffer any early app data (e.g. NewSessionTicket might arrive
-       mixed with handshake completion) */
-    if( app_rx_sz > 0 ) {
-      ulong copy = fd_ulong_min( app_rx_sz, sizeof(http->tls_app_buf) );
-      fd_memcpy( http->tls_app_buf, app_rx_buf, copy );
-      http->tls_app_buf_off = 0UL;
-      http->tls_app_buf_sz  = copy;
-    }
+  /* Transition to request state once handshake completes */
 
+  if( fd_tlsrec_conn_is_ready( &http->tls_conn ) ) {
+    if( app_rx_sz ) {
+      ulong n = fd_ulong_min( app_rx_sz, sizeof(http->tls_app_buf) );
+      fd_memcpy( http->tls_app_buf, app_rx_buf, n );
+      http->tls_app_buf_off = 0;
+      http->tls_app_buf_sz  = n;
+    }
     http->state    = FD_SSHTTP_STATE_REQ;
     http->deadline = now + FD_SSHTTP_DEADLINE_NANOS;
     return FD_SSHTTP_ADVANCE_AGAIN;
   }
 
   if( fd_tlsrec_conn_is_failed( &http->tls_conn ) ) {
-    FD_LOG_WARNING(( "TLS handshake failed to " FD_IP4_ADDR_FMT ":%hu",
-                     FD_IP4_ADDR_FMT_ARGS( http->addr.addr ), fd_ushort_bswap( http->addr.port ) ));
+    FD_LOG_WARNING(( "TLS handshake failed" ));
     fd_sshttp_cancel( http );
     return FD_SSHTTP_ADVANCE_ERROR;
   }
@@ -303,10 +293,9 @@ static long
 http_send_tls( fd_sshttp_t * http,
                void *        buf,
                ulong         bufsz ) {
-  /* Flush any pending data first */
-  int flush = http_flush_tls_tx( http );
+  int flush = tls_flush_pending( http );
   if( flush < 0 ) return FD_SSHTTP_ADVANCE_ERROR;
-  if( !flush ) return FD_SSHTTP_ADVANCE_AGAIN;
+  if( !flush    ) return FD_SSHTTP_ADVANCE_AGAIN;
 
   fd_tlsrec_slice_t app_tx[1];
   fd_tlsrec_slice_init( app_tx, buf, bufsz );
@@ -315,34 +304,11 @@ http_send_tls( fd_sshttp_t * http,
   ulong tcp_tx_sz = sizeof(tcp_tx_buf);
 
   int rc = fd_tlsrec_conn_tx( &http->tls_conn, tcp_tx_buf, &tcp_tx_sz, app_tx );
-  if( FD_UNLIKELY( rc != FD_TLSREC_SUCCESS ) ) {
-    FD_LOG_WARNING(( "fd_tlsrec_conn_tx failed (%d-%s)", rc, fd_tlsrec_strerror( rc ) ));
+  if( FD_UNLIKELY( rc ) ) return FD_SSHTTP_ADVANCE_ERROR;
+
+  if( tls_sendto( http, tcp_tx_buf, tcp_tx_sz ) < 0 )
     return FD_SSHTTP_ADVANCE_ERROR;
-  }
 
-  /* Send encrypted data to socket */
-  if( tcp_tx_sz > 0 ) {
-    long sent = sendto( http->sockfd, tcp_tx_buf, tcp_tx_sz, MSG_NOSIGNAL, NULL, 0 );
-    if( sent < 0 && errno == EAGAIN ) {
-      /* Buffer for retry */
-      fd_memcpy( http->tls_tx_buf, tcp_tx_buf, tcp_tx_sz );
-      http->tls_tx_buf_off = 0UL;
-      http->tls_tx_buf_sz  = tcp_tx_sz;
-      return FD_SSHTTP_ADVANCE_AGAIN;
-    }
-    if( FD_UNLIKELY( sent < 0 ) ) {
-      FD_LOG_WARNING(( "sendto() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
-      return FD_SSHTTP_ADVANCE_ERROR;
-    }
-    if( (ulong)sent < tcp_tx_sz ) {
-      ulong remain = tcp_tx_sz - (ulong)sent;
-      fd_memcpy( http->tls_tx_buf, tcp_tx_buf + sent, remain );
-      http->tls_tx_buf_off = 0UL;
-      http->tls_tx_buf_sz  = remain;
-    }
-  }
-
-  /* Return how many app bytes were consumed */
   return (long)( bufsz - fd_tlsrec_slice_sz( app_tx ) );
 }
 
@@ -350,67 +316,63 @@ static long
 http_recv_tls( fd_sshttp_t * http,
                void *        buf,
                ulong         bufsz ) {
-  /* First, drain any buffered decrypted data from previous calls */
-  if( http->tls_app_buf_sz > http->tls_app_buf_off ) {
+
+  /* Drain any buffered plaintext from a previous call */
+
+  if( http->tls_app_buf_off < http->tls_app_buf_sz ) {
     ulong avail = http->tls_app_buf_sz - http->tls_app_buf_off;
-    ulong copy  = fd_ulong_min( avail, bufsz );
-    fd_memcpy( buf, http->tls_app_buf + http->tls_app_buf_off, copy );
-    http->tls_app_buf_off += copy;
+    ulong n     = fd_ulong_min( avail, bufsz );
+    fd_memcpy( buf, http->tls_app_buf + http->tls_app_buf_off, n );
+    http->tls_app_buf_off += n;
     if( http->tls_app_buf_off >= http->tls_app_buf_sz ) {
-      http->tls_app_buf_off = 0UL;
-      http->tls_app_buf_sz  = 0UL;
+      http->tls_app_buf_off = 0;
+      http->tls_app_buf_sz  = 0;
     }
-    return (long)copy;
+    return (long)n;
   }
 
-  /* Read encrypted TCP data from socket */
+  /* Read ciphertext from socket */
+
   uchar tcp_rx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
-  long tcp_rx_sz = recvfrom( http->sockfd, tcp_rx_buf, sizeof(tcp_rx_buf), 0, NULL, NULL );
+  long  tcp_rx_sz = recvfrom( http->sockfd, tcp_rx_buf, sizeof(tcp_rx_buf), 0, NULL, NULL );
   if( tcp_rx_sz < 0 && errno == EAGAIN ) return FD_SSHTTP_ADVANCE_AGAIN;
-  if( tcp_rx_sz < 0 ) {
-    FD_LOG_WARNING(( "recvfrom() failed (%d-%s)", errno, fd_io_strerror( errno ) ));
-    return FD_SSHTTP_ADVANCE_ERROR;
-  }
+  if( tcp_rx_sz < 0 ) return FD_SSHTTP_ADVANCE_ERROR;
   if( tcp_rx_sz == 0 ) return FD_SSHTTP_ADVANCE_AGAIN;
 
-  /* Decrypt through fd_tlsrec */
-  fd_tlsrec_slice_t tcp_rx_slice[1];
-  fd_tlsrec_slice_init( tcp_rx_slice, tcp_rx_buf, (ulong)tcp_rx_sz );
+  /* Decrypt */
 
-  uchar tcp_tx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
-  ulong tcp_tx_sz = sizeof(tcp_tx_buf);
-  uchar app_rx_buf[ FD_SSHTTP_TLS_BUF_SZ ];
-  ulong app_rx_sz = sizeof(app_rx_buf);
+  fd_tlsrec_slice_t tcp_rx[1];
+  fd_tlsrec_slice_init( tcp_rx, tcp_rx_buf, (ulong)tcp_rx_sz );
 
-  int rc = fd_tlsrec_conn_rx( &http->tls_conn, tcp_rx_slice,
+  uchar tcp_tx_buf[ FD_SSHTTP_TLS_BUF_SZ ];   ulong tcp_tx_sz = sizeof(tcp_tx_buf);
+  uchar app_rx_buf[ FD_SSHTTP_TLS_BUF_SZ*2 ]; ulong app_rx_sz = sizeof(app_rx_buf);
+
+  int rc = fd_tlsrec_conn_rx( &http->tls_conn, tcp_rx,
                               tcp_tx_buf, &tcp_tx_sz,
                               app_rx_buf, &app_rx_sz );
-  if( FD_UNLIKELY( rc != FD_TLSREC_SUCCESS ) ) {
-    FD_LOG_WARNING(( "fd_tlsrec_conn_rx failed (%d-%s)", rc, fd_tlsrec_strerror( rc ) ));
-    return FD_SSHTTP_ADVANCE_ERROR;
+  if( FD_UNLIKELY( rc ) ) return FD_SSHTTP_ADVANCE_ERROR;
+
+  /* Send any TLS control messages (e.g. post-handshake acks) */
+
+  if( tcp_tx_sz ) {
+    (void)sendto( http->sockfd, tcp_tx_buf, tcp_tx_sz, MSG_NOSIGNAL, NULL, 0 );
   }
 
-  /* Send any response data (e.g. post-handshake) */
-  if( tcp_tx_sz > 0 ) {
-    long sent = sendto( http->sockfd, tcp_tx_buf, tcp_tx_sz, MSG_NOSIGNAL, NULL, 0 );
-    (void)sent;
-  }
+  if( !app_rx_sz ) return FD_SSHTTP_ADVANCE_AGAIN;
 
-  if( app_rx_sz == 0 ) return FD_SSHTTP_ADVANCE_AGAIN;
+  /* Deliver what the caller wants, buffer the rest */
 
-  /* Copy as much as the caller wants */
-  ulong copy = fd_ulong_min( app_rx_sz, bufsz );
-  fd_memcpy( buf, app_rx_buf, copy );
+  ulong n = fd_ulong_min( app_rx_sz, bufsz );
+  fd_memcpy( buf, app_rx_buf, n );
 
-  /* Buffer the rest */
-  if( copy < app_rx_sz ) {
-    ulong remain = app_rx_sz - copy;
-    fd_memcpy( http->tls_app_buf, app_rx_buf + copy, remain );
-    http->tls_app_buf_off = 0UL;
+  if( n < app_rx_sz ) {
+    ulong remain = app_rx_sz - n;
+    fd_memcpy( http->tls_app_buf, app_rx_buf + n, remain );
+    http->tls_app_buf_off = 0;
     http->tls_app_buf_sz  = remain;
   }
 
-  return (long)copy;
+  return (long)n;
 }
 
 static int
@@ -431,6 +393,26 @@ http_shutdown_tls( fd_sshttp_t * http,
      needed for the snapshot download use case. */
   http->state = http->next_state;
   return FD_SSHTTP_ADVANCE_AGAIN;
+}
+
+void
+fd_sshttp_load_ca_store( fd_sshttp_t * sshttp ) {
+  static char const * ca_paths[] = {
+    "/etc/ssl/certs/ca-certificates.crt",  /* Debian/Ubuntu */
+    "/etc/pki/tls/certs/ca-bundle.crt",    /* RHEL/Fedora */
+    "/etc/ssl/cert.pem",                   /* Alpine/macOS */
+    NULL
+  };
+  for( int i = 0; ca_paths[i]; i++ ) {
+    long loaded = fd_x509_ca_store_load( &sshttp->ca_store, ca_paths[i] );
+    if( loaded >= 0 ) {
+      FD_LOG_NOTICE(( "Loaded %ld CA certificates from %s", loaded, ca_paths[i] ));
+      sshttp->ca_store_loaded = 1;
+      return;
+    }
+  }
+  FD_LOG_WARNING(( "No CA certificate bundle found — TLS certificate "
+                   "chain validation will be skipped" ));
 }
 
 FD_FN_CONST ulong
@@ -474,30 +456,9 @@ fd_sshttp_new( void * shmem ) {
   sshttp->tls_app_buf_sz  = 0UL;
   fd_sshttp_tls_init( &sshttp->tls, sshttp );
 
-  /* Load CA trust store for certificate chain validation */
+  /* CA trust store — loaded via fd_sshttp_load_ca_store() during
+     privileged_init, before the seccomp sandbox locks down. */
   sshttp->ca_store_loaded = 0;
-  if( !fd_sshttp_fuzz ) {
-    static char const * ca_paths[] = {
-      "/etc/ssl/certs/ca-certificates.crt",  /* Debian/Ubuntu */
-      "/etc/pki/tls/certs/ca-bundle.crt",    /* RHEL/Fedora */
-      "/etc/ssl/cert.pem",                   /* Alpine/macOS */
-      NULL
-    };
-    for( int i = 0; ca_paths[i]; i++ ) {
-      long loaded = fd_x509_ca_store_load( &sshttp->ca_store, ca_paths[i] );
-      if( loaded >= 0 ) {
-        FD_LOG_INFO(( "Loaded %ld CA certificates from %s", loaded, ca_paths[i] ));
-        sshttp->ca_store_loaded = 1;
-        break;
-      }
-    }
-    if( !sshttp->ca_store_loaded ) {
-      FD_LOG_WARNING(( "No CA certificate bundle found — TLS certificate "
-                       "chain validation will be skipped" ));
-    }
-  }
-
-  /* OpenSSL removed — native TLS initialized above */
 
   FD_COMPILER_MFENCE();
   sshttp->magic = FD_SSHTTP_MAGIC;

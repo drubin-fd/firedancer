@@ -1429,8 +1429,6 @@ fd_tls_client_hs_wait_sh( fd_tls_t const *      const client,
   uchar transcript_hash[ 48 ];
   cs->hash_vt.fini( &transcript_clone, transcript_hash );
 
-  FD_LOG_WARNING(( "Key schedule: suite=%s hash_sz=%lu key_sz=%u", cs->name, (ulong)cs->hash_sz, (uint)cs->key_sz ));
-  FD_LOG_HEXDUMP_WARNING(( "transcript_hash (CH+SH)", transcript_hash, hs ));
 
   /* Derive ECDH input key material */
 
@@ -1475,11 +1473,6 @@ fd_tls_client_hs_wait_sh( fd_tls_t const *      const client,
                                     transcript_hash, hs,
                                     cs->hmac_fn );
 
-  FD_LOG_HEXDUMP_WARNING(( "ecdh_ikm", _ecdh_ikm, 32UL ));
-  FD_LOG_HEXDUMP_WARNING(( "handshake_secret", handshake_secret_buf, hs ));
-  FD_LOG_HEXDUMP_WARNING(( "client_hs_traffic_secret", handshake->client_hs_traffic_secret, hs ));
-  FD_LOG_HEXDUMP_WARNING(( "server_hs_traffic_secret", handshake->server_hs_traffic_secret, hs ));
-  FD_LOG_HEXDUMP_WARNING(( "client_random", handshake->base.client_random, 32UL ));
 
   /* Call back with handshake secrets */
 

@@ -17,7 +17,7 @@
 #include <netinet/tcp.h>
 #include <netinet/in.h>
 
-#define FD_SSRESOLVE_IO_BUF_SZ (4096UL)  /* Stack I/O buffer size for TLS */
+#define FD_SSRESOLVE_IO_BUF_SZ (16384UL+256UL)  /* Must hold a full TLS record (RFC 8446 §5.1) */
 
 #define FD_SSRESOLVE_CONNECT             (0) /* TLS handshake in progress */
 #define FD_SSRESOLVE_STATE_REQ           (1) /* sending request for snapshot */

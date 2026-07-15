@@ -20,6 +20,13 @@ fd_sshttp_new( void * shmem );
 fd_sshttp_t *
 fd_sshttp_join( void * sshttp );
 
+/* fd_sshttp_load_ca_store loads the system CA certificate bundle for
+   TLS certificate chain validation.  Must be called before the
+   seccomp sandbox locks down (i.e., during privileged_init). */
+
+void
+fd_sshttp_load_ca_store( fd_sshttp_t * http );
+
 char const *
 fd_sshttp_snapshot_name( fd_sshttp_t const * http );
 

@@ -21,11 +21,11 @@
 
 #define FD_SSHTTP_DEADLINE_NANOS (1L*1000L*1000L*1000L) /* 1 second  */
 
-/* FD_SSHTTP_TLS_BUF_SZ is the size of the TCP I/O buffers used when
-   shuttling data between the socket and fd_tlsrec.  Keep small to
-   avoid stack overflow in tile contexts.  The record layer handles
-   reassembly of larger records internally. */
-#define FD_SSHTTP_TLS_BUF_SZ (4096UL)
+/* FD_SSHTTP_TLS_BUF_SZ is the size of the I/O buffers used when
+   shuttling data between the socket and fd_tlsrec.  Must be large
+   enough to hold a full decrypted TLS record (up to 16384 bytes per
+   RFC 8446 Section 5.1). */
+#define FD_SSHTTP_TLS_BUF_SZ (16384UL+256UL)
 
 struct fd_sshttp_private {
   int   state;

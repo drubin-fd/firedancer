@@ -280,9 +280,6 @@ metrics_write( fd_snapct_tile_t * ctx ) {
 
   FD_MGAUGE_SET( SNAPCT, PREDICTED_SLOT,                ctx->predicted_incremental.slot );
 
-#if 0 /* OpenSSL removed */
-  FD_MCNT_SET(   SNAPCT, SSL_ALLOC_FAILED,                0UL );
-#endif
 
   FD_MGAUGE_SET( SNAPCT, STATE, (ulong)ctx->state );
 }
@@ -1871,8 +1868,6 @@ privileged_init( fd_topo_t const *      topo,
                                    FD_SCRATCH_ALLOC_APPEND( l, blacklist_pool_align(),     blacklist_pool_footprint( TOTAL_PEERS_MAX ) );
                                    FD_SCRATCH_ALLOC_APPEND( l, blacklist_map_align(),      blacklist_map_footprint( blacklist_map_chain_cnt_est( TOTAL_PEERS_MAX ) ) );
                                    FD_SCRATCH_ALLOC_APPEND( l, fd_adns_align(),            fd_adns_footprint( ADNS_REQS_MAX ) );
-
-  /* No OpenSSL — native TLS does not need a custom allocator */
 
   ctx->ssping = NULL;
   if( FD_LIKELY( download_enabled( tile ) ) )         ctx->ssping = fd_ssping_join( fd_ssping_new( _ssping, TOTAL_PEERS_MAX, 1UL, on_ping, ctx ) );

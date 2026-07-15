@@ -6,7 +6,6 @@
 
 #include "../../disco/topo/fd_topo.h"
 #include "../../disco/metrics/fd_metrics.h"
-/* OpenSSL removed — native fd_tls used instead */
 
 #include <sys/mman.h> /* memfd_create */
 #include <errno.h>
@@ -103,8 +102,6 @@ privileged_init( fd_topo_t const *      topo,
   fd_snapld_tile_t * ctx = FD_SCRATCH_ALLOC_APPEND( l, alignof(fd_snapld_tile_t), sizeof(fd_snapld_tile_t) );
   void * _sshttp         = FD_SCRATCH_ALLOC_APPEND( l, fd_sshttp_align(),          fd_sshttp_footprint()    );
 
-  /* No OpenSSL — native TLS does not need a custom allocator */
-
   ctx->sshttp = fd_sshttp_join( fd_sshttp_new( _sshttp ) );
   FD_TEST( ctx->sshttp );
 
@@ -137,6 +134,10 @@ privileged_init( fd_topo_t const *      topo,
       if( FD_UNLIKELY( -1==ctx->local_incr_fd ) ) FD_LOG_ERR(( "open() failed `%s` (%i-%s)", incr_path, errno, fd_io_strerror( errno ) ));
     }
   }
+
+  /* Load CA trust store while we still have filesystem access
+     (before seccomp sandbox locks down). */
+  fd_sshttp_load_ca_store( ctx->sshttp );
 
   /* Create a temporary file descriptor for our socket file descriptor.
      It is closed later in unprivileged init so that the sandbox sees
