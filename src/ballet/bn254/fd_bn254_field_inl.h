@@ -144,8 +144,31 @@ INLINE fd_bn254_fp_t *
 fd_bn254_fp_add( fd_bn254_fp_t * r,
                  fd_bn254_fp_t const * a,
                  fd_bn254_fp_t const * b ) {
+#if FD_HAS_X86 && defined(__ADX__)
+  /* t = a + b  (a,b < p < 2^254 so no carry out of 256 bits);
+     then r = min(t, t - p) via a branchless borrow-select.  This is a
+     shorter dependency chain than fiat's uint128-based add + cmov path. */
+  unsigned long long t0,t1,t2,t3, s0,s1,s2,s3;
+  uchar c;
+  c = _addcarry_u64( 0, a->limbs[0], b->limbs[0], &t0 );
+  c = _addcarry_u64( c, a->limbs[1], b->limbs[1], &t1 );
+  c = _addcarry_u64( c, a->limbs[2], b->limbs[2], &t2 );
+  c = _addcarry_u64( c, a->limbs[3], b->limbs[3], &t3 );
+  uchar br;
+  br = _subborrow_u64( 0,  t0, fd_bn254_const_p->limbs[0], &s0 );
+  br = _subborrow_u64( br, t1, fd_bn254_const_p->limbs[1], &s1 );
+  br = _subborrow_u64( br, t2, fd_bn254_const_p->limbs[2], &s2 );
+  br = _subborrow_u64( br, t3, fd_bn254_const_p->limbs[3], &s3 );
+  /* if t >= p (no borrow), keep s = t - p; else keep t */
+  r->limbs[0] = br ? t0 : s0;
+  r->limbs[1] = br ? t1 : s1;
+  r->limbs[2] = br ? t2 : s2;
+  r->limbs[3] = br ? t3 : s3;
+  return r;
+#else
   fiat_bn254_add( r->limbs, a->limbs, b->limbs );
   return r;
+#endif
 }
 
 /* r = a + b, output in [0, 2p).
@@ -179,8 +202,27 @@ INLINE fd_bn254_fp_t *
 fd_bn254_fp_sub( fd_bn254_fp_t * r,
                  fd_bn254_fp_t const * a,
                  fd_bn254_fp_t const * b ) {
+#if FD_HAS_X86 && defined(__ADX__)
+  /* t = a - b; if it borrowed, add p back.  Branchless via a borrow mask
+     ANDed into p.  Shorter dependency chain than fiat's uint128 path. */
+  unsigned long long t0,t1,t2,t3;
+  uchar br;
+  br = _subborrow_u64( 0,  a->limbs[0], b->limbs[0], &t0 );
+  br = _subborrow_u64( br, a->limbs[1], b->limbs[1], &t1 );
+  br = _subborrow_u64( br, a->limbs[2], b->limbs[2], &t2 );
+  br = _subborrow_u64( br, a->limbs[3], b->limbs[3], &t3 );
+  ulong mask = (ulong)0 - (ulong)br; /* all-ones if borrow */
+  uchar c;
+  c = _addcarry_u64( 0, t0, mask & fd_bn254_const_p->limbs[0], &t0 );
+  c = _addcarry_u64( c, t1, mask & fd_bn254_const_p->limbs[1], &t1 );
+  c = _addcarry_u64( c, t2, mask & fd_bn254_const_p->limbs[2], &t2 );
+  c = _addcarry_u64( c, t3, mask & fd_bn254_const_p->limbs[3], &t3 );
+  r->limbs[0]=(ulong)t0; r->limbs[1]=(ulong)t1; r->limbs[2]=(ulong)t2; r->limbs[3]=(ulong)t3;
+  return r;
+#else
   fiat_bn254_sub( r->limbs, a->limbs, b->limbs );
   return r;
+#endif
 }
 
 INLINE fd_bn254_fp_t *
