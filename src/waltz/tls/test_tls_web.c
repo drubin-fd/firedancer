@@ -68,6 +68,7 @@ struct fd_tls_web_result {
   uchar  server_key_type;
   ulong  server_pubkey_len;
   int    alpn_negotiated;
+  int    mlkem;
   int    peer_alert;        /* plaintext alert description from the server, -1 if none */
   uchar  hs_state;          /* FD_TLS_HS_{...} at the end of the probe */
 };
@@ -302,6 +303,7 @@ fd_tls_web_probe( struct fd_tls_web_conn *   c,
   result->server_key_type   = conn->hs.cli.server_key_type;
   result->server_pubkey_len = conn->hs.cli.server_pubkey_len;
   result->alpn_negotiated   = conn->hs.cli.alpn_negotiated;
+  result->mlkem             = conn->hs.cli.mlkem;
 
   if( !result->hs_ok ) return FD_TLS_WEB_FAIL;
   if( !result->verify_called || result->verify_err!=FD_X509_VERIFY_OK ) return FD_TLS_WEB_FAIL;
@@ -434,8 +436,9 @@ main( int     argc,
     }
 
     char why[ 192 ];
-    FD_LOG_NOTICE(( "%-30s %-11s key=%u/%lu alpn=%d %s",
+    FD_LOG_NOTICE(( "%-30s %-11s kex=%-14s key=%u/%lu alpn=%d %s",
                     host, fd_tls_web_outcome_str( outcome ),
+                    result.mlkem ? "X25519MLKEM768" : "X25519",
                     result.server_key_type, result.server_pubkey_len,
                     result.alpn_negotiated,
                     outcome==FD_TLS_WEB_UNREACHABLE ? "" : fd_tls_web_why( &result, why, sizeof(why) ) ));

@@ -422,6 +422,10 @@ test_tls_pair( fd_rng_t * rng ) {
   /* Check if connected */
   FD_TEST( srv_hs->base.state==FD_TLS_HS_CONNECTED );
   FD_TEST( cli_hs->base.state==FD_TLS_HS_CONNECTED );
+  FD_TEST( srv_hs->mlkem==1 );
+  FD_TEST( cli_hs->mlkem==1 );
+  uchar zero_seed[ FD_MLKEM768_SEED_SZ ] = {0};
+  FD_TEST( 0==memcmp( cli_hs->mlkem768_seed, zero_seed, sizeof(zero_seed) ) );
 
   test_server_hs = NULL;
   fd_tls_estate_srv_delete( srv_hs );
@@ -1729,6 +1733,214 @@ test_tls_client_rsa_cert( fd_rng_t * rng ) {
 }
 #endif
 
+static void
+test_tls_x25519mlkem768( fd_rng_t * rng ) {
+  /* 1. Wire decode length and duplicate checks */
+  {
+    uchar share_1120[ 2 + 4 + FD_TLS_X25519MLKEM768_SRV_KEY_SHARE_SZ ] = {0};
+    ushort list_sz = (ushort)( 4UL + FD_TLS_X25519MLKEM768_SRV_KEY_SHARE_SZ );
+    FD_STORE( ushort, share_1120+0, fd_ushort_bswap( list_sz ) );
+    FD_STORE( ushort, share_1120+2, fd_ushort_bswap( FD_TLS_GROUP_X25519MLKEM768 ) );
+    FD_STORE( ushort, share_1120+4, fd_ushort_bswap( (ushort)FD_TLS_X25519MLKEM768_SRV_KEY_SHARE_SZ ) );
+    fd_tls_key_share_t ks = {0};
+    /* Server-sized share (1120) must be rejected in ClientHello list (expects 1216) */
+    FD_TEST( fd_tls_decode_key_share_list( &ks, share_1120, sizeof(share_1120) )==-FD_TLS_ALERT_DECODE_ERROR );
+    /* Server-sized share (1120) succeeds in ServerHello single-entry decoder */
+    ks = (fd_tls_key_share_t){0};
+    FD_TEST( fd_tls_decode_key_share( &ks, share_1120+2, sizeof(share_1120)-2UL )==(long)(sizeof(share_1120)-2UL) );
+    FD_TEST( ks.has_x25519mlkem768 && !ks.has_x25519 && ks.x25519mlkem768==share_1120+6 );
+
+    uchar share_1216[ 2 + 2*(4 + FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ) ] = {0};
+    ulong entry_sz = 4UL + FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ;
+    FD_STORE( ushort, share_1216+0, fd_ushort_bswap( (ushort)entry_sz ) );
+    FD_STORE( ushort, share_1216+2, fd_ushort_bswap( FD_TLS_GROUP_X25519MLKEM768 ) );
+    FD_STORE( ushort, share_1216+4, fd_ushort_bswap( (ushort)FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ ) );
+    /* Client-sized share (1216) must be rejected in ServerHello decoder (expects 1120) */
+    ks = (fd_tls_key_share_t){0};
+    FD_TEST( fd_tls_decode_key_share( &ks, share_1216+2, entry_sz )==-FD_TLS_ALERT_DECODE_ERROR );
+    /* Client-sized share (1216) succeeds in ClientHello list */
+    ks = (fd_tls_key_share_t){0};
+    FD_TEST( fd_tls_decode_key_share_list( &ks, share_1216, 2UL+entry_sz )==(long)(2UL+entry_sz) );
+    FD_TEST( ks.has_x25519mlkem768 && !ks.has_x25519 && ks.x25519mlkem768==share_1216+6 );
+
+    /* Duplicate X25519MLKEM768 key share in ClientHello list is rejected */
+    FD_STORE( ushort, share_1216+0, fd_ushort_bswap( (ushort)(2UL*entry_sz) ) );
+    fd_memcpy( share_1216+2UL+entry_sz, share_1216+2UL, entry_sz );
+    ks = (fd_tls_key_share_t){0};
+    FD_TEST( fd_tls_decode_key_share_list( &ks, share_1216, sizeof(share_1216) )==-FD_TLS_ALERT_ILLEGAL_PARAMETER );
+  }
+
+  /* 2. Invalid ML-KEM-768 encapsulation key (coeff >= 3329) rejected with illegal_parameter */
+  {
+    fd_tls_t _client[1]; fd_tls_t * client = fd_tls_join( fd_tls_new( _client ) );
+    fd_tls_t _server[1]; fd_tls_t * server = fd_tls_join( fd_tls_new( _server ) );
+    prepare_tls_pair( rng, client, server );
+
+    uchar bad_share[ FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ ];
+    uchar seed[ FD_MLKEM768_SEED_SZ ] = {0};
+    fd_mlkem768_keygen( bad_share, seed );
+    fd_memcpy( bad_share + FD_MLKEM768_EK_SZ, client->kex_public_key, 32UL );
+    /* Corrupt first 12-bit coefficient to 3329 (0x0d01) */
+    bad_share[ 0 ] = 0x01;
+    bad_share[ 1 ] = (uchar)((bad_share[ 1 ] & 0xF0) | 0x0D);
+
+    fd_tls_client_hello_t ch = {
+      .supported_groups     = { .x25519mlkem768 = 1, .x25519 = 1 },
+      .signature_algorithms = { .ed25519 = 1 },
+      .key_share            = { .has_x25519mlkem768 = 1, .x25519mlkem768 = bad_share, .has_x25519 = 1 },
+    };
+    fd_memcpy( ch.key_share.x25519, client->kex_public_key, 32UL );
+    uchar wire[ 2048 ];
+    long body_sz = fd_tls_encode_client_hello( &ch, wire+4, sizeof(wire)-4UL );
+    FD_TEST( body_sz>0L );
+    fd_tls_msg_hdr_t hdr = { .type=FD_TLS_MSG_CLIENT_HELLO, .sz=fd_uint_to_tls_u24( (uint)body_sz ) };
+    FD_TEST( fd_tls_encode_msg_hdr( &hdr, wire, 4UL )==4L );
+
+    fd_tls_estate_srv_t hs[1]; FD_TEST( fd_tls_estate_srv_new( hs ) );
+    test_server_hs = hs;
+    test_record_reset( &test_server_out );
+    FD_TEST( fd_tls_server_handshake( server, hs, wire, 4UL+(ulong)body_sz, FD_TLS_LEVEL_INITIAL )
+             ==-FD_TLS_ALERT_ILLEGAL_PARAMETER );
+    FD_TEST( hs->base.reason==FD_TLS_REASON_MLKEM_FAIL );
+    FD_TEST( !test_record_recv( &test_server_out ) );
+
+    test_server_hs = NULL;
+    fd_tls_estate_srv_delete( hs );
+    fd_tls_delete( fd_tls_leave( server ) );
+    fd_tls_delete( fd_tls_leave( client ) );
+  }
+
+  /* 3. QUIC client does not offer X25519MLKEM768 and rejects unsolicited ML-KEM ServerHello */
+  {
+    fd_tls_t _client[1]; fd_tls_t * client = fd_tls_join( fd_tls_new( _client ) );
+    fd_tls_t _server[1]; fd_tls_t * server = fd_tls_join( fd_tls_new( _server ) );
+    prepare_tls_pair( rng, client, server );
+    client->quic            = 1;
+    client->quic_tp_self_fn = test_tls_quic_tp_self;
+
+    fd_tls_estate_cli_t cli_hs[1]; FD_TEST( fd_tls_estate_cli_new( cli_hs ) );
+    test_record_reset( &test_client_out );
+    FD_TEST( fd_tls_client_handshake( client, cli_hs, NULL, 0UL, FD_TLS_LEVEL_INITIAL )==0L );
+    FD_TEST( !cli_hs->offered_mlkem );
+
+    test_record_t * rec = test_record_recv( &test_client_out );
+    FD_TEST( rec );
+    fd_tls_client_hello_t ch = {0};
+    FD_TEST( fd_tls_decode_client_hello( &ch, rec->buf+4, rec->cur-4UL )==(long)(rec->cur-4UL) );
+    FD_TEST( !ch.supported_groups.x25519mlkem768 && ch.supported_groups.x25519 );
+    FD_TEST( !ch.key_share.has_x25519mlkem768 && ch.key_share.has_x25519 );
+
+    /* Rogue server sends X25519MLKEM768 ServerHello */
+    uchar srv_share[ FD_TLS_X25519MLKEM768_SRV_KEY_SHARE_SZ ] = {0};
+    fd_memcpy( srv_share + FD_MLKEM768_CT_SZ, server->kex_public_key, 32UL );
+    fd_tls_server_hello_t sh = {
+      .cipher_suite = FD_TLS_CIPHER_SUITE_AES_128_GCM_SHA256,
+      .key_share    = { .has_x25519mlkem768 = 1, .x25519mlkem768 = srv_share },
+    };
+    uchar sh_wire[ 2048 ];
+    long sh_body_sz = fd_tls_encode_server_hello( &sh, sh_wire+4, sizeof(sh_wire)-4UL );
+    FD_TEST( sh_body_sz>0L );
+    fd_tls_msg_hdr_t sh_hdr = { .type=FD_TLS_MSG_SERVER_HELLO, .sz=fd_uint_to_tls_u24( (uint)sh_body_sz ) };
+    FD_TEST( fd_tls_encode_msg_hdr( &sh_hdr, sh_wire, 4UL )==4L );
+    FD_TEST( fd_tls_client_handshake( client, cli_hs, sh_wire, 4UL+(ulong)sh_body_sz, FD_TLS_LEVEL_INITIAL )
+             ==-FD_TLS_ALERT_ILLEGAL_PARAMETER );
+
+    test_record_reset( &test_client_out );
+    fd_tls_estate_cli_delete( cli_hs );
+    fd_tls_delete( fd_tls_leave( server ) );
+    fd_tls_delete( fd_tls_leave( client ) );
+  }
+
+  /* 4. Server HRR for X25519MLKEM768 and enforcement on ClientHello2 */
+  {
+    fd_tls_t _client[1]; fd_tls_t * client = fd_tls_join( fd_tls_new( _client ) );
+    fd_tls_t _server[1]; fd_tls_t * server = fd_tls_join( fd_tls_new( _server ) );
+    prepare_tls_pair( rng, client, server );
+
+    /* Build ClientHello1 advertising X25519MLKEM768+X25519 with an empty key_share */
+    uchar dummy_share[ FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ ];
+    uchar seed[ FD_MLKEM768_SEED_SZ ] = {0};
+    fd_mlkem768_keygen( dummy_share, seed );
+    fd_memcpy( dummy_share + FD_MLKEM768_EK_SZ, client->kex_public_key, 32UL );
+    fd_tls_client_hello_t ch = {
+      .supported_groups     = { .x25519mlkem768 = 1, .x25519 = 1 },
+      .signature_algorithms = { .ed25519 = 1 },
+      .key_share            = { .has_x25519mlkem768 = 1, .x25519mlkem768 = dummy_share, .has_x25519 = 1 },
+    };
+    fd_memcpy( ch.key_share.x25519, client->kex_public_key, 32UL );
+
+    /* Encode full CH2 for later */
+    uchar ch2_mlkem[ 2048 ];
+    long ch2_mlkem_body = fd_tls_encode_client_hello( &ch, ch2_mlkem+4, sizeof(ch2_mlkem)-4UL );
+    FD_TEST( ch2_mlkem_body>0L );
+    fd_tls_msg_hdr_t ch2_hdr = { .type=FD_TLS_MSG_CLIENT_HELLO, .sz=fd_uint_to_tls_u24( (uint)ch2_mlkem_body ) };
+    FD_TEST( fd_tls_encode_msg_hdr( &ch2_hdr, ch2_mlkem, 4UL )==4L );
+
+    /* Encode CH1 with empty key_share by stripping entries from ch2_mlkem */
+    uchar ch1[ 2048 ];
+    fd_memcpy( ch1, ch2_mlkem, 4UL+(ulong)ch2_mlkem_body );
+    ulong ch1_sz = 4UL+(ulong)ch2_mlkem_body;
+    ulong ext_off = 4UL+41UL;
+    ulong off = ext_off+2UL;
+    while( off<ch1_sz && fd_ushort_bswap( FD_LOAD( ushort, ch1+off ) )!=FD_TLS_EXT_KEY_SHARE )
+      off += 4UL+fd_ushort_bswap( FD_LOAD( ushort, ch1+off+2UL ) );
+    FD_TEST( off<ch1_sz );
+    ulong old_ext_sz = fd_ushort_bswap( FD_LOAD( ushort, ch1+off+2UL ) );
+    ulong drop = old_ext_sz - 2UL;
+    FD_STORE( ushort, ch1+off+2UL, fd_ushort_bswap( (ushort)2 ) );
+    FD_STORE( ushort, ch1+off+4UL, 0 );
+    memmove( ch1+off+6UL, ch1+off+4UL+old_ext_sz, ch1_sz - (off+4UL+old_ext_sz) );
+    ch1_sz -= drop;
+    FD_STORE( ushort, ch1+ext_off, fd_ushort_bswap( (ushort)(ch1_sz-ext_off-2UL) ) );
+    fd_tls_msg_hdr_t ch1_hdr = { .type=FD_TLS_MSG_CLIENT_HELLO, .sz=fd_uint_to_tls_u24( (uint)(ch1_sz-4UL) ) };
+    FD_TEST( fd_tls_encode_msg_hdr( &ch1_hdr, ch1, 4UL )==4L );
+
+    /* Encode CH2 with X25519-only share (must be rejected after ML-KEM HRR) */
+    fd_tls_client_hello_t ch_x25519 = {
+      .supported_groups     = { .x25519mlkem768 = 1, .x25519 = 1 },
+      .signature_algorithms = { .ed25519 = 1 },
+      .key_share            = { .has_x25519 = 1 },
+    };
+    fd_memcpy( ch_x25519.key_share.x25519, client->kex_public_key, 32UL );
+    uchar ch2_x25519[ 512 ];
+    long ch2_x25519_body = fd_tls_encode_client_hello( &ch_x25519, ch2_x25519+4, sizeof(ch2_x25519)-4UL );
+    FD_TEST( ch2_x25519_body>0L );
+    fd_tls_msg_hdr_t ch2x_hdr = { .type=FD_TLS_MSG_CLIENT_HELLO, .sz=fd_uint_to_tls_u24( (uint)ch2_x25519_body ) };
+    FD_TEST( fd_tls_encode_msg_hdr( &ch2x_hdr, ch2_x25519, 4UL )==4L );
+
+    /* Case A: CH1 -> HRR(X25519MLKEM768) -> CH2(X25519 only) fails */
+    fd_tls_estate_srv_t hs[1]; FD_TEST( fd_tls_estate_srv_new( hs ) );
+    test_server_hs = hs;
+    test_record_reset( &test_server_out );
+    FD_TEST( fd_tls_server_handshake( server, hs, ch1, ch1_sz, FD_TLS_LEVEL_INITIAL )==(long)ch1_sz );
+    FD_TEST( hs->hello_retry && hs->retry_mlkem );
+    test_record_t * hrr = test_record_recv( &test_server_out );
+    FD_TEST( hrr && hrr->buf[0]==FD_TLS_MSG_SERVER_HELLO );
+    /* Last 2 bytes of HRR are selected_group = 0x11ec */
+    FD_TEST( fd_ushort_bswap( FD_LOAD( ushort, hrr->buf + hrr->cur - 2UL ) )==FD_TLS_GROUP_X25519MLKEM768 );
+    FD_TEST( fd_tls_server_handshake( server, hs, ch2_x25519, 4UL+(ulong)ch2_x25519_body, FD_TLS_LEVEL_INITIAL )
+             ==-FD_TLS_ALERT_ILLEGAL_PARAMETER );
+    FD_TEST( hs->base.reason==FD_TLS_REASON_CH_RETRY_KS );
+    fd_tls_estate_srv_delete( hs );
+
+    /* Case B: CH1 -> HRR(X25519MLKEM768) -> CH2(X25519MLKEM768) succeeds */
+    FD_TEST( fd_tls_estate_srv_new( hs ) );
+    test_server_hs = hs;
+    test_record_reset( &test_server_out );
+    FD_TEST( fd_tls_server_handshake( server, hs, ch1, ch1_sz, FD_TLS_LEVEL_INITIAL )==(long)ch1_sz );
+    FD_TEST( test_record_recv( &test_server_out ) );
+    FD_TEST( fd_tls_server_handshake( server, hs, ch2_mlkem, 4UL+(ulong)ch2_mlkem_body, FD_TLS_LEVEL_INITIAL )
+             ==(long)(4UL+(ulong)ch2_mlkem_body) );
+    FD_TEST( hs->mlkem==1 && hs->base.state==FD_TLS_HS_WAIT_FINISHED );
+
+    test_record_reset( &test_server_out );
+    test_server_hs = NULL;
+    fd_tls_estate_srv_delete( hs );
+    fd_tls_delete( fd_tls_leave( server ) );
+    fd_tls_delete( fd_tls_leave( client ) );
+  }
+}
+
 int
 main( int     argc,
       char ** argv) {
@@ -1740,6 +1952,7 @@ main( int     argc,
   test_tls_psk_last();
   test_tls_vectors();
   test_tls_pair( rng );
+  test_tls_x25519mlkem768( rng );
   test_tls_client_hello_required_extensions( rng );
   test_tls_client_wrong_ciphersuite( rng );
   test_tls_server_wrong_ciphersuite( rng );

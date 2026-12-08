@@ -215,16 +215,27 @@ fd_tls_encode_client_hello( fd_tls_client_hello_t const * in,
   uchar  ext_supported_versions_sz       = 2;
   ushort ext_supported_versions[1]       = { FD_TLS_VERSION_TLS13 };
 
+  int    ks_mlkem  = !!in->key_share.has_x25519mlkem768;
+  int    ks_x25519 = in->key_share.has_x25519 || !ks_mlkem;
+  if( FD_UNLIKELY( ks_mlkem && !in->key_share.x25519mlkem768 ) )
+    return -(long)FD_TLS_ALERT_INTERNAL_ERROR;
+
   ushort ext_key_share_ext_type = FD_TLS_EXT_KEY_SHARE;
-  ushort ext_key_share_ext_sz   = 38;
-  ushort ext_key_share_sz1      = 36;
-  ushort ext_key_share_group    = FD_TLS_GROUP_X25519;
-  ushort ext_key_share_sz       = 32;
+  ushort ext_key_share_list_sz  = (ushort)(
+    ( ks_mlkem  ? (4UL + FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ) : 0UL ) +
+    ( ks_x25519 ? (4UL + 32UL)                                   : 0UL ) );
+  ushort ext_key_share_ext_sz   = (ushort)( 2U + ext_key_share_list_sz );
+
+  ushort ext_supported_groups[ 2 ];
+  ulong  ext_supported_groups_cnt = 0UL;
+  if( in->supported_groups.x25519mlkem768 )
+    ext_supported_groups[ ext_supported_groups_cnt++ ] = FD_TLS_GROUP_X25519MLKEM768;
+  if( in->supported_groups.x25519 || !ext_supported_groups_cnt )
+    ext_supported_groups[ ext_supported_groups_cnt++ ] = FD_TLS_GROUP_X25519;
 
   ushort ext_supported_groups_ext_type = FD_TLS_EXT_SUPPORTED_GROUPS;
-  ushort ext_supported_groups_ext_sz   = 4;
-  ushort ext_supported_groups_sz       = 2;
-  ushort ext_supported_groups[1]       = { FD_TLS_GROUP_X25519 };
+  ushort ext_supported_groups_sz       = (ushort)( 2UL * ext_supported_groups_cnt );
+  ushort ext_supported_groups_ext_sz   = (ushort)( 2U + ext_supported_groups_sz );
 
   /* Advertise the signature algorithms the caller opted into, in
      descending order of preference */
@@ -254,18 +265,41 @@ fd_tls_encode_client_hello( fd_tls_client_hello_t const * in,
     FIELD( 3,  ext_supported_versions,            ushort, 1    ) \
     FIELD( 4, &ext_key_share_ext_type,            ushort, 1    ) \
     FIELD( 5, &ext_key_share_ext_sz,              ushort, 1    ) \
-    FIELD( 6, &ext_key_share_sz1,                 ushort, 1    ) \
-    FIELD( 7, &ext_key_share_group,               ushort, 1    ) \
-    FIELD( 8, &ext_key_share_sz,                  ushort, 1    ) \
-    FIELD( 9, &in->key_share.x25519[0],           uchar,  32UL ) \
-    FIELD(10, &ext_supported_groups_ext_type,     ushort, 1    ) \
-    FIELD(11, &ext_supported_groups_ext_sz,       ushort, 1    ) \
-    FIELD(12, &ext_supported_groups_sz,           ushort, 1    ) \
-    FIELD(13,  ext_supported_groups,              ushort, 1    ) \
-    FIELD(14, &ext_sigalg_ext_type,               ushort, 1    ) \
-    FIELD(15, &ext_sigalg_ext_sz,                 ushort, 1    ) \
-    FIELD(16, &ext_sigalg_sz,                     ushort, 1    ) \
-    FIELD(17,  ext_sigalg,                        ushort, ext_sigalg_cnt )
+    FIELD( 6, &ext_key_share_list_sz,             ushort, 1    )
+    FD_TLS_ENCODE_STATIC_BATCH( FIELDS )
+# undef FIELDS
+
+  if( ks_mlkem ) {
+    ushort ks_group = FD_TLS_GROUP_X25519MLKEM768;
+    ushort ks_sz    = (ushort)FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ;
+#   define FIELDS( FIELD )                                                           \
+      FIELD( 0, &ks_group,                   ushort, 1                            ) \
+      FIELD( 1, &ks_sz,                      ushort, 1                            ) \
+      FIELD( 2, in->key_share.x25519mlkem768, uchar, FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ )
+      FD_TLS_ENCODE_STATIC_BATCH( FIELDS )
+#   undef FIELDS
+  }
+
+  if( ks_x25519 ) {
+    ushort ks_group = FD_TLS_GROUP_X25519;
+    ushort ks_sz    = 32;
+#   define FIELDS( FIELD )                                   \
+      FIELD( 0, &ks_group,              ushort, 1          ) \
+      FIELD( 1, &ks_sz,                 ushort, 1          ) \
+      FIELD( 2, &in->key_share.x25519[0], uchar, 32UL      )
+      FD_TLS_ENCODE_STATIC_BATCH( FIELDS )
+#   undef FIELDS
+  }
+
+# define FIELDS( FIELD ) \
+    FIELD( 0, &ext_supported_groups_ext_type,     ushort, 1                        ) \
+    FIELD( 1, &ext_supported_groups_ext_sz,       ushort, 1                        ) \
+    FIELD( 2, &ext_supported_groups_sz,           ushort, 1                        ) \
+    FIELD( 3,  ext_supported_groups,              ushort, ext_supported_groups_cnt ) \
+    FIELD( 4, &ext_sigalg_ext_type,               ushort, 1                        ) \
+    FIELD( 5, &ext_sigalg_ext_sz,                 ushort, 1                        ) \
+    FIELD( 6, &ext_sigalg_sz,                     ushort, 1                        ) \
+    FIELD( 7,  ext_sigalg,                        ushort, ext_sigalg_cnt           )
     FD_TLS_ENCODE_STATIC_BATCH( FIELDS )
 # undef FIELDS
 
@@ -461,7 +495,7 @@ fd_tls_decode_server_hello( fd_tls_server_hello_t * out,
     return -(long)FD_TLS_ALERT_ILLEGAL_PARAMETER;
   if( FD_UNLIKELY( !(seen & (1UL<<FD_TLS_EXT_KEY_SHARE)) ) )
     return -(long)FD_TLS_ALERT_MISSING_EXTENSION;
-  if( FD_UNLIKELY( !out->key_share.has_x25519 ) )
+  if( FD_UNLIKELY( !out->key_share.has_x25519 && !out->key_share.has_x25519mlkem768 ) )
     return -(long)FD_TLS_ALERT_ILLEGAL_PARAMETER;
 
   return (long)( wire_laddr - (ulong)wire );
@@ -501,20 +535,25 @@ fd_tls_encode_server_hello( fd_tls_server_hello_t const * in,
   ushort ext_supported_versions[1]       = { FD_TLS_VERSION_TLS13 };
   ushort ext_supported_versions_ext_sz   = sizeof(ext_supported_versions);
 
+  int           use_mlkem    = !!in->key_share.has_x25519mlkem768;
+  uchar const * ks_data      = use_mlkem ? in->key_share.x25519mlkem768 : &in->key_share.x25519[0];
+  ulong         ks_data_sz   = use_mlkem ? FD_TLS_X25519MLKEM768_SRV_KEY_SHARE_SZ : 32UL;
+  if( FD_UNLIKELY( !ks_data ) ) return -(long)FD_TLS_ALERT_INTERNAL_ERROR;
+
   ushort ext_key_share_ext_type = FD_TLS_EXT_KEY_SHARE;
-  ushort ext_key_share_ext_sz   = sizeof(ushort) + sizeof(ushort) + 32UL;
-  ushort ext_key_share_group    = FD_TLS_GROUP_X25519;
-  ushort ext_key_share_sz       = 32UL;
+  ushort ext_key_share_ext_sz   = (ushort)( sizeof(ushort) + sizeof(ushort) + ks_data_sz );
+  ushort ext_key_share_group    = use_mlkem ? FD_TLS_GROUP_X25519MLKEM768 : FD_TLS_GROUP_X25519;
+  ushort ext_key_share_sz       = (ushort)ks_data_sz;
 
 # define FIELDS( FIELD )                                         \
-    FIELD( 0, &ext_supported_versions_ext_type,   ushort, 1    ) \
-    FIELD( 1, &ext_supported_versions_ext_sz,     ushort, 1    ) \
-    FIELD( 2,  ext_supported_versions,            ushort, 1    ) \
-    FIELD( 3, &ext_key_share_ext_type,            ushort, 1    ) \
-    FIELD( 4, &ext_key_share_ext_sz,              ushort, 1    ) \
-    FIELD( 5, &ext_key_share_group,               ushort, 1    ) \
-    FIELD( 6, &ext_key_share_sz,                  ushort, 1    ) \
-    FIELD( 7, &in->key_share.x25519[0],           uchar,  32UL )
+    FIELD( 0, &ext_supported_versions_ext_type,   ushort, 1          ) \
+    FIELD( 1, &ext_supported_versions_ext_sz,     ushort, 1          ) \
+    FIELD( 2,  ext_supported_versions,            ushort, 1          ) \
+    FIELD( 3, &ext_key_share_ext_type,            ushort, 1          ) \
+    FIELD( 4, &ext_key_share_ext_sz,              ushort, 1          ) \
+    FIELD( 5, &ext_key_share_group,               ushort, 1          ) \
+    FIELD( 6, &ext_key_share_sz,                  ushort, 1          ) \
+    FIELD( 7,  ks_data,                           uchar,  ks_data_sz )
     FD_TLS_ENCODE_STATIC_BATCH( FIELDS )
 # undef FIELDS
 
@@ -555,7 +594,9 @@ fd_tls_encode_hello_retry_request( fd_tls_server_hello_t const * in,
 
   ushort ext_key_share_ext_type = FD_TLS_EXT_KEY_SHARE;
   ushort ext_key_share_ext_sz   = sizeof(ushort);
-  ushort ext_key_share_group    = FD_TLS_GROUP_X25519;
+  ushort ext_key_share_group    = in->key_share.has_x25519mlkem768
+                                    ? FD_TLS_GROUP_X25519MLKEM768
+                                    : FD_TLS_GROUP_X25519;
 
 # define FIELDS( FIELD )                                         \
     FIELD( 0, &ext_supported_versions_ext_type,   ushort, 1    ) \
@@ -920,6 +961,9 @@ fd_tls_decode_ext_supported_groups( fd_tls_ext_supported_groups_t * out,
     case FD_TLS_GROUP_X25519:
       out->x25519 = 1;
       break;
+    case FD_TLS_GROUP_X25519MLKEM768:
+      out->x25519mlkem768 = 1;
+      break;
     default:
       /* Ignore unsupported groups ... */
       break;
@@ -1007,10 +1051,11 @@ fd_tls_decode_ext_signature_algorithms( fd_tls_ext_signature_algorithms_t * out,
   return (long)( wire_laddr - (ulong)wire );
 }
 
-long
-fd_tls_decode_key_share( fd_tls_key_share_t * out,
-                         uchar const *        wire,
-                         ulong                wire_sz ) {
+static long
+fd_tls_decode_key_share_entry( fd_tls_key_share_t * out,
+                               uchar const *        wire,
+                               ulong                wire_sz,
+                               int                  is_server ) {
 
   ulong wire_laddr = (ulong)wire;
 
@@ -1037,6 +1082,17 @@ fd_tls_decode_key_share( fd_tls_key_share_t * out,
     out->has_x25519 = 1;
     memcpy( out->x25519, (uchar const *)wire_laddr, 32UL );
     break;
+  case FD_TLS_GROUP_X25519MLKEM768: {
+    ulong expected_sz = is_server ? FD_TLS_X25519MLKEM768_SRV_KEY_SHARE_SZ
+                                  : FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ;
+    if( FD_UNLIKELY( kex_data_sz != expected_sz ) )
+      return -(long)FD_TLS_ALERT_DECODE_ERROR;
+    if( FD_UNLIKELY( out->has_x25519mlkem768 ) )
+      return -(long)FD_TLS_ALERT_ILLEGAL_PARAMETER;
+    out->has_x25519mlkem768 = 1;
+    out->x25519mlkem768     = (uchar const *)wire_laddr;
+    break;
+  }
   default:
     /* Ignore unsupported key share groups ... */
     break;
@@ -1050,6 +1106,13 @@ fd_tls_decode_key_share( fd_tls_key_share_t * out,
 }
 
 long
+fd_tls_decode_key_share( fd_tls_key_share_t * out,
+                         uchar const *        wire,
+                         ulong                wire_sz ) {
+  return fd_tls_decode_key_share_entry( out, wire, wire_sz, 1 );
+}
+
+long
 fd_tls_decode_key_share_list( fd_tls_key_share_t * out,
                               uchar const *        wire,
                               ulong                wire_sz ) {
@@ -1057,7 +1120,10 @@ fd_tls_decode_key_share_list( fd_tls_key_share_t * out,
   ulong wire_laddr = (ulong)wire;
 
   FD_TLS_DECODE_LIST_BEGIN( ushort, alignof(uchar) ) {
-    FD_TLS_DECODE_SUB( fd_tls_decode_key_share, out );
+    long sub_res = fd_tls_decode_key_share_entry( out, (uchar const *)wire_laddr, list_stop - wire_laddr, 0 );
+    if( FD_UNLIKELY( sub_res<0L ) ) return sub_res;
+    wire_laddr += (ulong)sub_res;
+    wire_sz    -= (ulong)sub_res;
   }
   FD_TLS_DECODE_LIST_END
 

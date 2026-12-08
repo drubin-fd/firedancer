@@ -2,6 +2,7 @@
 #define HEADER_fd_src_waltz_tls_fd_tls_estate_h
 
 #include "../fd_waltz_base.h"
+#include "../../ballet/mlkem/fd_mlkem.h"
 #include "../../ballet/sha256/fd_sha256.h"
 #include "../../ballet/x509/fd_x509.h"
 
@@ -150,6 +151,8 @@ struct fd_tls_estate_srv {
 
   uchar client_cert : 1;  /* 0: no client auth  1: client cert */
   uchar hello_retry : 1;
+  uchar retry_mlkem : 1;  /* 1: HelloRetryRequest asked for X25519MLKEM768 */
+  uchar mlkem       : 1;  /* 1: negotiated X25519MLKEM768 (RFC 10024) */
 
   fd_tls_transcript_t transcript;
   uchar               client_hs_secret[32];
@@ -217,7 +220,13 @@ struct fd_tls_estate_cli {
   uchar client_cert_empty : 1;  /* no compatible CertificateVerify scheme */
   uchar server_pubkey_pin : 1;  /* if 1, require cert to match server_pubkey */
   uchar alpn_negotiated   : 1;  /* if 1, server selected the offered ALPN */
-  uchar cert_verify_err;         /* FD_X509_VERIFY_{...} if ca_store is set, else 0 */
+  uchar offered_mlkem     : 1;  /* if 1, ClientHello offered X25519MLKEM768 */
+  uchar mlkem             : 1;  /* if 1, server selected X25519MLKEM768 (RFC 10024) */
+  uchar cert_verify_err;        /* FD_X509_VERIFY_{...} if ca_store is set, else 0 */
+
+  /* Ephemeral ML-KEM-768 decapsulation seed (RFC 10024).
+     Cleared as soon as ServerHello is processed. */
+  uchar mlkem768_seed[ FD_MLKEM768_SEED_SZ ];
 
   /* TCP middlebox compat (RFC 8446 Section 4.1.2) */
   uchar session_id[ 32 ];

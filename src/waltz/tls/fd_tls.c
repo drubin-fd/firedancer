@@ -4,6 +4,7 @@
 #include "../../ballet/ed25519/fd_ed25519.h"
 #include "../../ballet/ed25519/fd_x25519.h"
 #include "../../ballet/hmac/fd_hmac.h"
+#include "../../ballet/mlkem/fd_mlkem.h"
 #include "../../ballet/secp256r1/fd_secp256r1.h"
 #include "../../ballet/x509/fd_x509.h"
 #include "../../ballet/x509/fd_x509_verify.h"
@@ -124,6 +125,11 @@ fd_tls_estate_cli_new( void * mem ) {
 static void
 fd_tls_clear_secret( uchar (*secret)[ 32 ] ) {
   fd_memzero_explicit( *secret, 32UL );
+}
+
+static void
+fd_tls_clear_ikm( uchar (*ikm)[ 64 ] ) {
+  fd_memzero_explicit( *ikm, 64UL );
 }
 
 void *
@@ -325,13 +331,15 @@ static long
 fd_tls_server_hs_retry( fd_tls_t const *              server,
                         fd_tls_estate_srv_t *         handshake,
                         fd_tls_client_hello_t const * ch,
-                        uchar const                   ch1_hash[32] ) {
+                        uchar const                   ch1_hash[32],
+                        int                           use_mlkem ) {
 
   if( FD_UNLIKELY( handshake->hello_retry ) ) {
-    /* Already retried but still no X25519 share */
+    /* Already retried but still no matching key share */
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_ILLEGAL_PARAMETER, FD_TLS_REASON_CH_RETRY_KS );
   }
   handshake->hello_retry = 1;
+  handshake->retry_mlkem = !!use_mlkem;
 
   /* Message buffer */
 # define MSG_BUFSZ 512UL
@@ -362,10 +370,10 @@ fd_tls_server_hs_retry( fd_tls_t const *              server,
 
     fd_tls_server_hello_t sh = {
       .cipher_suite = FD_TLS_CIPHER_SUITE_AES_128_GCM_SHA256,
-      .key_share    = { .has_x25519 = 1 },
+      .key_share    = { .has_x25519         = !use_mlkem,
+                        .has_x25519mlkem768 = !!use_mlkem },
       .session_id   = ch->session_id,
     };
-    memcpy( sh.key_share.x25519, server->kex_public_key, 32UL );
 
     /* Encode server hello */
 
@@ -433,8 +441,9 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
   if( FD_UNLIKELY( !server->cert_x509_sz ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_INTERNAL_ERROR, FD_TLS_REASON_NO_X509 );
 
-  /* Message buffer */
-# define MSG_BUFSZ FD_TLS_SERVER_CERT_MSG_SZ_MAX
+  /* Message buffer (sized for X25519MLKEM768 ServerHello and X.509 cert) */
+# define MSG_BUFSZ (2048UL)
+  FD_STATIC_ASSERT( MSG_BUFSZ >= FD_TLS_SERVER_CERT_MSG_SZ_MAX, msg_bufsz_cert );
   uchar msg_buf[ MSG_BUFSZ ];
 
   /* Transcript hasher */
@@ -491,7 +500,9 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_MISSING_EXTENSION, FD_TLS_REASON_CH_NEG_KX );
   if( FD_UNLIKELY( !ch.has_signature_algorithms ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_MISSING_EXTENSION, FD_TLS_REASON_CH_NEG_SIG );
-  if( FD_UNLIKELY( !ch.supported_groups.x25519 ) )
+  int can_mlkem  = !server->quic && ch.supported_groups.x25519mlkem768;
+  int can_x25519 = ch.supported_groups.x25519;
+  if( FD_UNLIKELY( !can_mlkem && !can_x25519 ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_CH_NEG_KX );
   if( FD_UNLIKELY( !ch.signature_algorithms.ed25519 ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_CH_NEG_SIG );
@@ -532,14 +543,59 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
 
   fd_sha256_append( &transcript, record, read_sz );
 
-  /* Retry if key share is missing */
+  /* Select key share or trigger HelloRetryRequest */
 
-  if( !ch.key_share.has_x25519 ) {
+  int use_mlkem = 0;
+  if( handshake->hello_retry ) {
+    if( handshake->retry_mlkem ) {
+      if( FD_UNLIKELY( !can_mlkem || !ch.key_share.has_x25519mlkem768 ) )
+        return fd_tls_alert( &handshake->base, FD_TLS_ALERT_ILLEGAL_PARAMETER, FD_TLS_REASON_CH_RETRY_KS );
+      use_mlkem = 1;
+    } else {
+      if( FD_UNLIKELY( !can_x25519 || !ch.key_share.has_x25519 ) )
+        return fd_tls_alert( &handshake->base, FD_TLS_ALERT_ILLEGAL_PARAMETER, FD_TLS_REASON_CH_RETRY_KS );
+    }
+  } else if( can_mlkem && ch.key_share.has_x25519mlkem768 ) {
+    use_mlkem = 1;
+  } else if( !( can_x25519 && ch.key_share.has_x25519 ) ) {
     uchar ch1_hash[ 32 ];
     fd_sha256_fini( &transcript, ch1_hash );
-    long rc = fd_tls_server_hs_retry( server, handshake, &ch, ch1_hash );
+    long rc = fd_tls_server_hs_retry( server, handshake, &ch, ch1_hash, can_mlkem );
     /**/ rc = fd_long_if( rc>=0, (long)read_sz, rc );
     return rc;
+  }
+  handshake->mlkem = !!use_mlkem;
+
+  /* Perform key exchange before sending ServerHello so an invalid
+     encapsulation key or low-order X25519 share aborts cleanly. */
+
+  uchar ikm[ 64 ] __attribute__((cleanup(fd_tls_clear_ikm)));
+  ulong ikm_sz;
+  uchar mlkem_srv_share[ FD_TLS_X25519MLKEM768_SRV_KEY_SHARE_SZ ];
+
+  if( use_mlkem ) {
+    /* RFC 10024 Section 3.1: X25519MLKEM768
+       Server key_share: ML-KEM-768 ciphertext (1088) || X25519 pubkey (32)
+       Shared secret:    ML-KEM-768 ss         (32)   || X25519 ss     (32) */
+    uchar mlkem_rand[ FD_MLKEM768_RAND_SZ ] __attribute__((cleanup(fd_tls_clear_secret)));
+    fd_chacha_rng_read32( server->rng, mlkem_rand );
+    if( FD_UNLIKELY( fd_mlkem768_encaps( mlkem_srv_share,
+                                         ikm,
+                                         ch.key_share.x25519mlkem768,
+                                         mlkem_rand )!=FD_MLKEM_SUCCESS ) )
+      return fd_tls_alert( &handshake->base, FD_TLS_ALERT_ILLEGAL_PARAMETER, FD_TLS_REASON_MLKEM_FAIL );
+    fd_memcpy( mlkem_srv_share + FD_MLKEM768_CT_SZ, server->kex_public_key, 32UL );
+    if( FD_UNLIKELY( !fd_x25519_exchange( ikm + FD_MLKEM768_SHARED_SECRET_SZ,
+                                          server->kex_private_key,
+                                          ch.key_share.x25519mlkem768 + FD_MLKEM768_EK_SZ ) ) )
+      return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_X25519_FAIL );
+    ikm_sz = FD_MLKEM768_SHARED_SECRET_SZ + 32UL;
+  } else {
+    if( FD_UNLIKELY( !fd_x25519_exchange( ikm,
+                                          server->kex_private_key,
+                                          ch.key_share.x25519 ) ) )
+      return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_X25519_FAIL );
+    ikm_sz = 32UL;
   }
 
   /* Respond with server hello ****************************************/
@@ -567,7 +623,9 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
 
     fd_tls_server_hello_t sh = {
       .cipher_suite = FD_TLS_CIPHER_SUITE_AES_128_GCM_SHA256,
-      .key_share    = { .has_x25519 = 1 },
+      .key_share    = { .has_x25519         = !use_mlkem,
+                        .has_x25519mlkem768 = !!use_mlkem,
+                        .x25519mlkem768     = use_mlkem ? mlkem_srv_share : NULL },
       .session_id   = ch.session_id,
     };
     memcpy( sh.random,           server_random,            32UL );
@@ -606,22 +664,13 @@ fd_tls_server_hs_start( fd_tls_t const *      const server,
   uchar transcript_hash[ 32 ];
   fd_sha256_fini( &transcript_clone, transcript_hash );
 
-  /* Derive ECDH input key material */
-
-  uchar _ecdh_ikm[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  void * ecdh_ikm = fd_x25519_exchange( _ecdh_ikm,
-                                        server->kex_private_key,
-                                        ch.key_share.x25519 );
-  if( FD_UNLIKELY( !ecdh_ikm ) )
-    return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_X25519_FAIL );
-
   /* RFC 8446 Section 7.1: Handshake Secret = HKDF-Extract(
        salt = Derive-Secret(Early Secret, "derived", ""),
-       IKM  = (EC)DHE shared secret)
+       IKM  = (EC)DHE / hybrid PQ shared secret)
      RFC 5869 Section 2.2: PRK = HMAC-Hash(key=salt, data=IKM) */
 
   uchar handshake_secret[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_hmac_sha256( /* IKM  */ ecdh_ikm,          32UL,
+  fd_hmac_sha256( /* IKM  */ ikm,               ikm_sz,
                   /* salt */ handshake_derived, 32UL,
                   /* out  */ handshake_secret );
 
@@ -1262,8 +1311,8 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
   if( FD_UNLIKELY( quic_tp_sz > (long)FD_TLS_EXT_QUIC_PARAMS_SZ_MAX ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_DECODE_ERROR, FD_TLS_REASON_QUIC_TP_OVERSZ );
 
-  /* Message buffer (sized for session_id + SNI) */
-# define MSG_BUFSZ 1024UL
+  /* Message buffer (sized for X25519MLKEM768 key share + session_id + SNI) */
+# define MSG_BUFSZ 2560UL
   uchar msg_buf[ MSG_BUFSZ ];
 
   fd_sha256_init( &handshake->transcript );
@@ -1278,15 +1327,25 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
   /* Remember client random for SSLKEYLOGFILE */
   fd_memcpy( handshake->base.client_random, client_random, 32UL );
 
-  /* Generate session_id for TCP middlebox compat (RFC 8446 Section 4.1.2) */
+  /* Generate session_id for TCP middlebox compat (RFC 8446 Section 4.1.2)
+     and ephemeral ML-KEM-768 key share (RFC 10024) outside QUIC mode. */
 
   uchar session_id_buf[ 32 ];
   uchar session_id_sz = 0;
+  uchar mlkem_cli_share[ FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ ];
+  int   offer_mlkem = !client->quic;
+  handshake->offered_mlkem = !!offer_mlkem;
   if( !client->quic ) {
     fd_chacha_rng_read32( client->rng, session_id_buf );
     session_id_sz = 32;
     fd_memcpy( handshake->session_id, session_id_buf, 32UL );
     handshake->session_id_sz = 32;
+  }
+  if( offer_mlkem ) {
+    fd_chacha_rng_read32( client->rng, handshake->mlkem768_seed        );
+    fd_chacha_rng_read32( client->rng, handshake->mlkem768_seed + 32UL );
+    fd_mlkem768_keygen( mlkem_cli_share, handshake->mlkem768_seed );
+    fd_memcpy( mlkem_cli_share + FD_MLKEM768_EK_SZ, client->kex_public_key, 32UL );
   }
 
   /* Create client hello message */
@@ -1307,7 +1366,7 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
 
     fd_tls_client_hello_t ch = {
       .supported_versions   = { .tls13=1 },
-      .supported_groups     = { .x25519=1 },
+      .supported_groups     = { .x25519=1, .x25519mlkem768=!!offer_mlkem },
       /* TPU/QUIC peers always present Ed25519 identities.  Only the
          TCP-based TLS client talks to CAs issuing ECDSA certs. */
       .signature_algorithms =
@@ -1324,7 +1383,9 @@ fd_tls_client_hs_start( fd_tls_t const * const      client,
           .rsa_pkcs1_sha384       = !client->quic && FD_HAS_INT128,
           .rsa_pkcs1_sha512       = !client->quic && FD_HAS_INT128 },
       .cipher_suites        = { .aes_128_gcm_sha256=1 },
-      .key_share            = { .has_x25519=1 },
+      .key_share            = { .has_x25519         = 1,
+                                .has_x25519mlkem768 = !!offer_mlkem,
+                                .x25519mlkem768     = offer_mlkem ? mlkem_cli_share : NULL },
       .session_id = {
         .buf   = session_id_sz ? session_id_buf : NULL,
         .bufsz = session_id_sz,
@@ -1434,10 +1495,13 @@ fd_tls_client_hs_wait_sh( fd_tls_t const *      const client,
                    ( 0!=memcmp( sh->session_id.buf, handshake->session_id, handshake->session_id_sz ) ) ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_ILLEGAL_PARAMETER, FD_TLS_REASON_SH_SESSION_ID );
 
-  /* Server must select a cipher suite offered by ClientHello. */
+  /* Server must select a cipher suite and key share group offered by
+     ClientHello. */
 
   if( FD_UNLIKELY( sh->cipher_suite != FD_TLS_CIPHER_SUITE_AES_128_GCM_SHA256 ) )
     return fd_tls_alert( &handshake->base, FD_TLS_ALERT_ILLEGAL_PARAMETER, FD_TLS_REASON_SH_NEG_CIPHER );
+  if( FD_UNLIKELY( sh->key_share.has_x25519mlkem768 && !handshake->offered_mlkem ) )
+    return fd_tls_alert( &handshake->base, FD_TLS_ALERT_ILLEGAL_PARAMETER, FD_TLS_REASON_SH_PARSE );
 
   /* Record server hello in transcript hash */
 
@@ -1451,22 +1515,36 @@ fd_tls_client_hs_wait_sh( fd_tls_t const *      const client,
   uchar transcript_hash[ 32 ];
   fd_sha256_fini( &transcript_clone, transcript_hash );
 
-  /* Derive ECDH input key material */
+  /* Derive key exchange input key material */
 
-  uchar _ecdh_ikm[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  void * ecdh_ikm = fd_x25519_exchange( _ecdh_ikm,
-                                        client->kex_private_key,
-                                        sh->key_share.x25519 );
-  if( FD_UNLIKELY( !ecdh_ikm ) )
-    return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_X25519_FAIL );
+  uchar ikm[ 64 ] __attribute__((cleanup(fd_tls_clear_ikm)));
+  ulong ikm_sz;
+
+  if( sh->key_share.has_x25519mlkem768 ) {
+    handshake->mlkem = 1;
+    fd_mlkem768_decaps( ikm, sh->key_share.x25519mlkem768, handshake->mlkem768_seed );
+    fd_memzero_explicit( handshake->mlkem768_seed, sizeof(handshake->mlkem768_seed) );
+    if( FD_UNLIKELY( !fd_x25519_exchange( ikm + FD_MLKEM768_SHARED_SECRET_SZ,
+                                          client->kex_private_key,
+                                          sh->key_share.x25519mlkem768 + FD_MLKEM768_CT_SZ ) ) )
+      return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_X25519_FAIL );
+    ikm_sz = FD_MLKEM768_SHARED_SECRET_SZ + 32UL;
+  } else {
+    fd_memzero_explicit( handshake->mlkem768_seed, sizeof(handshake->mlkem768_seed) );
+    if( FD_UNLIKELY( !fd_x25519_exchange( ikm,
+                                          client->kex_private_key,
+                                          sh->key_share.x25519 ) ) )
+      return fd_tls_alert( &handshake->base, FD_TLS_ALERT_HANDSHAKE_FAILURE, FD_TLS_REASON_X25519_FAIL );
+    ikm_sz = 32UL;
+  }
 
   /* RFC 8446 Section 7.1: Handshake Secret = HKDF-Extract(
        salt = Derive-Secret(Early Secret, "derived", ""),
-       IKM  = (EC)DHE shared secret)
+       IKM  = (EC)DHE / hybrid PQ shared secret)
      RFC 5869 Section 2.2: PRK = HMAC-Hash(key=salt, data=IKM) */
 
   uchar handshake_secret[ 32 ] __attribute__((cleanup(fd_tls_clear_secret)));
-  fd_hmac_sha256( /* IKM  */ ecdh_ikm,          32UL,
+  fd_hmac_sha256( /* IKM  */ ikm,               ikm_sz,
                   /* salt */ handshake_derived, 32UL,
                   /* out  */ handshake_secret );
 
@@ -2107,7 +2185,7 @@ fd_tls_reason_cstr( uint reason ) {
   case FD_TLS_REASON_CH_NEG_VER:
     return "unsupported TLS version (fd_tls only supports TLS 1.3)";
   case FD_TLS_REASON_CH_NEG_KX:
-    return "ClientHello did not advertise X25519 as a supported key exchange alg";
+    return "ClientHello did not advertise a supported key exchange group";
   case FD_TLS_REASON_CH_NEG_SIG:
     return "ClientHello did not advertise Ed25519 as a supported signature alg";
   case FD_TLS_REASON_CH_NEG_CIPHER:
@@ -2117,9 +2195,11 @@ fd_tls_reason_cstr( uint reason ) {
   case FD_TLS_REASON_CH_NO_QUIC:
     return "client does not support QUIC (missing QUIC transport params)";
   case FD_TLS_REASON_CH_RETRY_KS:
-    return "client didn't provide an X25519 key share even after a RetryHelloRequest";
+    return "client didn't provide the requested key share after HelloRetryRequest";
   case FD_TLS_REASON_X25519_FAIL:
     return "X25519 key exchange failed";
+  case FD_TLS_REASON_MLKEM_FAIL:
+    return "ML-KEM-768 key encapsulation failed";
   case FD_TLS_REASON_NO_X509:
     return "local X.509 certificate is not configured";
   case FD_TLS_REASON_WRONG_PUBKEY:

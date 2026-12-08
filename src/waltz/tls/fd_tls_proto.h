@@ -15,6 +15,7 @@
    provided. */
 
 #include "../fd_waltz_base.h"
+#include "../../ballet/mlkem/fd_mlkem.h"
 #include <stddef.h>
 
 /* TLS Extensions *****************************************************/
@@ -45,11 +46,12 @@ struct fd_tls_ext_server_name {
 
 typedef struct fd_tls_ext_server_name fd_tls_ext_server_name_t;
 
-/* Supported ECDHE groups (RFC 8422, 7919)
+/* Supported ECDHE / hybrid PQ groups (RFC 8422, 7919, 10024)
    Type: FD_TLS_EXT_TYPE_SUPPORTED_GROUPS */
 
 struct fd_tls_ext_supported_groups {
-  uchar x25519 : 1;
+  uchar x25519         : 1;
+  uchar x25519mlkem768 : 1;
 };
 
 typedef struct fd_tls_ext_supported_groups fd_tls_ext_supported_groups_t;
@@ -72,8 +74,13 @@ struct fd_tls_ext_signature_algorithms {
 typedef struct fd_tls_ext_signature_algorithms fd_tls_ext_signature_algorithms_t;
 
 struct fd_tls_key_share {
-  uchar has_x25519 : 1;
-  uchar x25519[ 32 ];
+  uchar         has_x25519         : 1;
+  uchar         has_x25519mlkem768 : 1;
+  uchar         x25519[ 32 ];
+  /* Points to 1216 bytes (ek || x25519) in ClientHello or 1120 bytes
+     (ct || x25519) in ServerHello.  Lifetime matches the wire buffer
+     (on decode) or caller buffer (on encode). */
+  uchar const * x25519mlkem768;
 };
 
 typedef struct fd_tls_key_share fd_tls_key_share_t;
@@ -269,8 +276,16 @@ typedef struct fd_tls_finished fd_tls_finished_t;
 
 /* TLS supported_groups extension */
 
-#define FD_TLS_GROUP_SECP256R1 ((ushort)23)
-#define FD_TLS_GROUP_X25519    ((ushort)29)
+#define FD_TLS_GROUP_SECP256R1      ((ushort)0x0017)
+#define FD_TLS_GROUP_X25519         ((ushort)0x001d)
+#define FD_TLS_GROUP_X25519MLKEM768 ((ushort)0x11ec)  /* RFC 10024 */
+
+/* RFC 10024 X25519MLKEM768 key share sizes:
+   Client: ML-KEM-768 encapsulation key (1184) || X25519 pubkey (32)
+   Server: ML-KEM-768 ciphertext        (1088) || X25519 pubkey (32) */
+
+#define FD_TLS_X25519MLKEM768_CLI_KEY_SHARE_SZ (FD_MLKEM768_EK_SZ+32UL)
+#define FD_TLS_X25519MLKEM768_SRV_KEY_SHARE_SZ (FD_MLKEM768_CT_SZ+32UL)
 
 /* TLS supported_versions extension */
 

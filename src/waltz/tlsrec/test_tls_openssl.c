@@ -697,12 +697,21 @@ check_established( fd_peer_t *   f,
   CASE_TEST( SSL_is_init_finished( o->ssl ) );
   CASE_TEST( ossl_obs.alert_rx==-1 && ossl_obs.alert_tx==-1 );
 
+  int fd_is_client = !f->conn->hs.base.server;
+  int fd_mlkem     = fd_is_client ? f->conn->hs.cli.mlkem : f->conn->hs.srv.mlkem;
   CASE_TEST( 0==strcmp( SSL_get_version( o->ssl ), "TLSv1.3" ) );
   CASE_TEST( 0==strcmp( SSL_CIPHER_get_name( SSL_get_current_cipher( o->ssl ) ), "TLS_AES_128_GCM_SHA256" ) );
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+  {
+    char const * gname = SSL_group_to_name( o->ssl, (int)SSL_get_negotiated_group( o->ssl ) );
+    CASE_TEST( gname && 0==strcmp( gname, fd_mlkem ? "X25519MLKEM768" : "x25519" ) );
+  }
+#else
+  CASE_TEST( !fd_mlkem );
   CASE_TEST( SSL_get_negotiated_group( o->ssl )==NID_X25519 );
+#endif
   CASE_TEST( !SSL_session_reused( o->ssl ) );
 
-  int fd_is_client = !f->conn->hs.base.server;
   CASE_TEST( ossl_obs.have_client_random );
   CASE_TEST( 0==memcmp( ossl_obs.client_random, f->conn->hs.base.client_random, 32UL ) );
   CASE_TEST( ossl_obs.secret_mask==0xfUL );
@@ -942,6 +951,38 @@ test_fd_client_matrix( pki_t * p, fd_rng_t * rng ) {
     if( client_auth==1 ) cert_free( &cli_cert );
   }
   FD_LOG_NOTICE(( "fd client success matrix: %lu handshakes", n_cases ));
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+  /* Explicit group selection: X25519MLKEM768, hybrid preference, and X25519 fallback */
+  {
+    char const * const srv_groups[] = { "X25519MLKEM768", "X25519MLKEM768:X25519", "X25519" };
+    char const * const exp_group[]  = { "X25519MLKEM768", "X25519MLKEM768",        "x25519" };
+    int const          exp_mlkem[]  = { 1,                1,                       0        };
+    for( ulong gi=0UL; gi<3UL; gi++ )
+    for( ulong fi=0UL; fi<FRAG_CNT; fi++ ) {
+      char name[ 128 ];
+      snprintf( name, sizeof(name), "fd client groups=%s frag=%lu", srv_groups[gi], frag_sizes[fi] );
+      cur_case = name;
+      fd_peer_t *   f = fd_peer_mem;
+      ossl_peer_t * o = ossl_peer_mem;
+      ossl_peer_init( o, &(ossl_cfg_t){
+        .is_server = 1, .cert = &p->srv_ed25519, .groups = srv_groups[gi],
+      } );
+      fd_peer_init( f, &(fd_cfg_t){
+        .host = "www.example.com", .ca_store = p->store,
+      }, rng );
+      pump( f, o, frag_sizes[fi] );
+      check_established( f, o );
+      CASE_TEST( f->conn->hs.cli.mlkem==exp_mlkem[gi] );
+      char const * gname = SSL_group_to_name( o->ssl, (int)SSL_get_negotiated_group( o->ssl ) );
+      CASE_TEST( gname && 0==strcmp( gname, exp_group[gi] ) );
+      if( fi==0UL ) post_handshake_traffic( f, o, frag_sizes[fi], rng );
+      else          exchange_app_data( f, o, 3000UL, frag_sizes[fi], rng );
+      ossl_peer_fini( o );
+    }
+    FD_LOG_NOTICE(( "fd client RFC 10024 group negotiation: pass" ));
+  }
+#endif
 }
 
 /* fd client <-> OpenSSL server: failures *****************************/
@@ -1080,13 +1121,30 @@ test_fd_client_failures( pki_t * p, fd_rng_t * rng ) {
 
 static void
 test_fd_server_matrix( pki_t * p, fd_rng_t * rng ) {
-  char const * const group_lists[] = { "X25519", "P-256:X25519", "X25519:P-256" };
-  int const expect_hrr[]           = { 0,        1,              0              };
+  char const * const group_lists[] = {
+    "X25519", "P-256:X25519", "X25519:P-256",
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    "X25519MLKEM768", "P-256:X25519MLKEM768", "X25519MLKEM768:X25519",
+#endif
+  };
+  int const expect_hrr[] = {
+    0, 1, 0,
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    0, 1, 0,
+#endif
+  };
+  int const expect_mlkem[] = {
+    0, 0, 0,
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    1, 1, 1,
+#endif
+  };
+  ulong const group_cnt = sizeof(group_lists)/sizeof(group_lists[0]);
   cert_t const * trust[] = { &p->root_ed25519 };
   ulong n_cases = 0UL;
 
   for( int mock=0; mock<2; mock++ )
-  for( ulong gi=0UL; gi<3UL; gi++ )
+  for( ulong gi=0UL; gi<group_cnt; gi++ )
   for( int no_mb=0; no_mb<2; no_mb++ )
   for( int alpn=0; alpn<2; alpn++ )
   for( int sigalgs_ed=0; sigalgs_ed<2; sigalgs_ed++ )
@@ -1124,6 +1182,11 @@ test_fd_server_matrix( pki_t * p, fd_rng_t * rng ) {
     check_established( f, o );
 
     CASE_TEST( f->conn->hs.srv.hello_retry==expect_hrr[gi] );
+    CASE_TEST( f->conn->hs.srv.mlkem==expect_mlkem[gi] );
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+    char const * gname = SSL_group_to_name( o->ssl, (int)SSL_get_negotiated_group( o->ssl ) );
+    CASE_TEST( gname && 0==strcmp( gname, expect_mlkem[gi] ? "X25519MLKEM768" : "x25519" ) );
+#endif
     uchar cli_pub[ 32 ];
     ossl_cert_raw_ed25519( &p->cli_ed25519, cli_pub );
     CASE_TEST( 0==memcmp( f->conn->hs.srv.client_pubkey, cli_pub, 32UL ) );

@@ -67,6 +67,16 @@ readonly -a S2N_FILES=(
   x86/generic/bignum_sqr.S
   x86/generic/bignum_sub.S
   x86/generic/word_negmodinv.S
+  x86/mlkem/mlkem_basemul_k3.S
+  x86/mlkem/mlkem_frombytes.S
+  x86/mlkem/mlkem_intt.S
+  x86/mlkem/mlkem_mulcache_compute.S
+  x86/mlkem/mlkem_ntt.S
+  x86/mlkem/mlkem_reduce.S
+  x86/mlkem/mlkem_rej_uniform_VARIABLE_TIME.S
+  x86/mlkem/mlkem_tobytes.S
+  x86/mlkem/mlkem_tomont.S
+  x86/mlkem/mlkem_unpack.S
   x86/p256/bignum_add_p256.S
   x86/p256/bignum_demont_p256.S
   x86/p256/bignum_demont_p256_alt.S

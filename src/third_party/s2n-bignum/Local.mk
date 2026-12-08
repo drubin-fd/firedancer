@@ -35,6 +35,16 @@ S2N_BIGNUM_ASMS:=\
   x86/generic/bignum_sqr \
   x86/generic/bignum_sub \
   x86/generic/word_negmodinv \
+  x86/mlkem/mlkem_basemul_k3 \
+  x86/mlkem/mlkem_frombytes \
+  x86/mlkem/mlkem_intt \
+  x86/mlkem/mlkem_mulcache_compute \
+  x86/mlkem/mlkem_ntt \
+  x86/mlkem/mlkem_reduce \
+  x86/mlkem/mlkem_rej_uniform_VARIABLE_TIME \
+  x86/mlkem/mlkem_tobytes \
+  x86/mlkem/mlkem_tomont \
+  x86/mlkem/mlkem_unpack \
   x86/p256/bignum_add_p256 \
   x86/p256/bignum_demont_p256 \
   x86/p256/bignum_demont_p256_alt \

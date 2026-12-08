@@ -28,9 +28,10 @@
 
    ### Key Exchange
 
-   Peers exchange symmetric keys using X25519, an Elliptic Curve Diffie-
-   Hellman key exchange scheme using Curve25519.  Pre-shared keys and
-   other key exchange schemes are currently not supported.
+   Peers exchange symmetric keys using X25519MLKEM768 (RFC 10024,
+   post-quantum hybrid X25519 + ML-KEM-768, used outside of QUIC mode)
+   and X25519 (Curve25519 ECDHE).  Pre-shared keys and other key
+   exchange schemes are currently not supported.
 
    ### Data Confidentiality and Integratity
 
@@ -65,6 +66,10 @@
 
      RFC 7748: Elliptic Curves for Security
      https://datatracker.ietf.org/doc/html/rfc7748
+
+     RFC 10024: Post-Quantum Hybrid ECDHE-MLKEM Key Agreement for
+                TLSv1.3
+     https://datatracker.ietf.org/doc/html/rfc10024
 
      RFC 5288: AES Galois Counter Mode (GCM) Cipher Suites for TLS
      https://datatracker.ietf.org/doc/html/rfc5288 */
@@ -306,6 +311,7 @@ typedef struct fd_tls fd_tls_t;
 #define FD_TLS_REASON_ED25519_FAIL    (12)  /* Ed25519 signature validation failed */
 #define FD_TLS_REASON_SECP256R1_FAIL  (14)  /* ECDSA P-256 signature validation failed */
 #define FD_TLS_REASON_RSA_FAIL        (15)  /* RSA-PSS signature validation failed */
+#define FD_TLS_REASON_MLKEM_FAIL      (16)  /* ML-KEM-768 key encapsulation failed */
 
 #define FD_TLS_REASON_CH_EXPECTED    (101)  /* wanted ClientHello, got another msg type */
 #define FD_TLS_REASON_CH_PARSE       (103)  /* failed to parse ClientHello */
