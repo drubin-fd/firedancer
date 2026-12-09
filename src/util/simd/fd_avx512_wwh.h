@@ -37,11 +37,39 @@ static inline void  wwh_stu( void * m, wwh_t x ) { _mm512_storeu_epi32( m, x ); 
 
 /* Arithmetic operations */
 
-#define wwh_add(x,y) _mm512_add_epi16( (x), (y) ) /* wwh( x0+y0, x1+y1, ... x31+y31 ) */
-#define wwh_sub(x,y) _mm512_sub_epi16( (x), (y) ) /* wwh( x0-y0, x1-y1, ... x31-y31 ) */
-
+#define wwh_add(x,y)   _mm512_add_epi16  ( (x), (y) ) /* wwh( x0+y0,       x1+y1,       ... x31+y31       ) */
+#define wwh_sub(x,y)   _mm512_sub_epi16  ( (x), (y) ) /* wwh( x0-y0,       x1-y1,       ... x31-y31       ) */
+#define wwh_mullo(x,y) _mm512_mullo_epi16( (x), (y) ) /* wwh( x0*y0,       x1*y1,       ... x31*y31       ) */
+#define wwh_mulhi(x,y) _mm512_mulhi_epu16( (x), (y) ) /* wwh( (x0*y0)>>16, (x1*y1)>>16, ... (x31*y31)>>16 ) */
+#define wwh_mul(x,y)   wwh_mullo( (x), (y) )
 
 /* Bit operations */
 
-#define wwh_shl(a,imm) _mm512_slli_epi16( (a), (imm) ) /* [ a0<<imm a1<<imm ... a31<<imm ] */
-#define wwh_shr(a,imm) _mm512_srli_epi16( (a), (imm) ) /* [ a0>>imm a1>>imm ... a31>>imm ] */
+#define wwh_shl(a,imm)        _mm512_slli_epi16  ( (a), (imm) ) /* [ a0<<imm a1<<imm ... a31<<imm ] */
+#define wwh_shr(a,imm)        _mm512_srli_epi16  ( (a), (imm) ) /* [ a0>>imm a1>>imm ... a31>>imm ] */
+#define wwh_shl_vector(a,b)   _mm512_sllv_epi16  ( (a), (b) )
+#define wwh_shr_vector(a,b)   _mm512_srlv_epi16  ( (a), (b) )
+#define wwh_and(a,b)          _mm512_and_si512   ( (a), (b) )
+#define wwh_andnot(a,b)       _mm512_andnot_si512( (a), (b) )
+#define wwh_or(a,b)           _mm512_or_si512    ( (a), (b) )
+#define wwh_xor(a,b)          _mm512_xor_si512   ( (a), (b) )
+
+/* Comparison & conditional operations */
+
+#define wwh_eq(x,y)         ((uint)_mm512_cmpeq_epu16_mask     ( (x), (y) ))
+#define wwh_ne(x,y)         ((uint)_mm512_cmpneq_epu16_mask    ( (x), (y) ))
+#define wwh_gt(x,y)         ((uint)_mm512_cmpgt_epu16_mask     ( (x), (y) ))
+#define wwh_lt(x,y)         ((uint)_mm512_cmplt_epu16_mask     ( (x), (y) ))
+#define wwh_ge(x,y)         ((uint)_mm512_cmpge_epu16_mask     ( (x), (y) ))
+#define wwh_le(x,y)         ((uint)_mm512_cmple_epu16_mask     ( (x), (y) ))
+#define wwh_lt_if(c,x,y)    ((uint)_mm512_mask_cmplt_epu16_mask( (__mmask32)(c), (x), (y) ))
+
+#define wwh_shr_if(c,x,n,z) _mm512_mask_srli_epi16( (z), (__mmask32)(c), (x), (n) )
+#if defined(__AVX512VBMI2__)
+#define wwh_compress(c,x)   _mm512_maskz_compress_epi16( (__mmask32)(c), (x) )
+#endif
+
+/* Width conversions */
+
+#define wwh_to_wwi_lo(x) _mm512_cvtepu16_epi32( _mm512_castsi512_si256( (x) ) )
+#define wwh_to_wwi_hi(x) _mm512_cvtepu16_epi32( _mm512_extracti64x4_epi64( (x), 1 ) )

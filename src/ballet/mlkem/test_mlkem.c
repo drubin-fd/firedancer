@@ -7,7 +7,7 @@
 
 #define FD_MLKEM_FORCE_REF
 #define FD_MLKEM_API(name) ref_mlkem768_##name
-#include "fd_mlkem.c"
+#include "ref/fd_mlkem.c"
 #undef FD_MLKEM_API
 #undef FD_MLKEM_FORCE_REF
 
@@ -101,7 +101,7 @@ test_mlkem768_edge_cases( fd_rng_t * rng ) {
   uchar * ss1  = ss1_buf  + 1;
   uchar * ss2  = ss2_buf  + 1;
 
-  for( ulong iter=0UL; iter<16UL; iter++ ) {
+  for( ulong iter=0UL; iter<64UL; iter++ ) {
     for( ulong i=0UL; i<FD_MLKEM768_SEED_SZ; i++ ) seed[ i ] = fd_rng_uchar( rng );
     for( ulong i=0UL; i<FD_MLKEM768_RAND_SZ; i++ ) rand[ i ] = fd_rng_uchar( rng );
 

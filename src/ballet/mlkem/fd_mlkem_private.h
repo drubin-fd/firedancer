@@ -2,7 +2,7 @@
 #define HEADER_fd_src_ballet_mlkem_fd_mlkem_private_h
 
 #include "fd_mlkem.h"
-#include "../keccak256/fd_keccak256_private.h"
+#include "../keccak256/fd_shake_private.h"
 
 #define FD_MLKEM_Q          (3329)
 #define FD_MLKEM768_K       (  3UL)
@@ -25,10 +25,10 @@ typedef struct fd_mlkem_mulcache fd_mlkem_mulcache_t;
 /* FIPS 202 / FIPS 203 Section 4.1 symmetric primitives built on
    fd_keccak256_core (Keccak-f[1600]). */
 
-#define FD_MLKEM_SHA3_256_RATE (136UL)
-#define FD_MLKEM_SHA3_512_RATE ( 72UL)
-#define FD_MLKEM_SHAKE128_RATE (168UL)
-#define FD_MLKEM_SHAKE256_RATE (136UL)
+#define FD_MLKEM_SHA3_256_RATE FD_SHA3_256_RATE
+#define FD_MLKEM_SHA3_512_RATE FD_SHA3_512_RATE
+#define FD_MLKEM_SHAKE128_RATE FD_SHAKE128_RATE
+#define FD_MLKEM_SHAKE256_RATE FD_SHAKE256_RATE
 
 /* H(s) := SHA3-256(s) */
 

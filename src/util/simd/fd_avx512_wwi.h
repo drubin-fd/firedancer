@@ -54,6 +54,9 @@ static inline void  wwi_st( int * m, wwi_t x ) { _mm512_store_epi32( m, x ); }  
 static inline wwi_t wwi_ldu( void const * m ) { return _mm512_loadu_epi32( m ); } /* wwi( m[0], m[1], ... m[15]) */
 static inline void  wwi_stu( void * m, wwi_t x ) { _mm512_storeu_epi32( m, x ); } /* does m[0] = x0, m[1] = x1, ... m[15] = xf */
 
+static inline wwi_t wwi_ldu_ifz( int c, void const * m ) { return _mm512_maskz_loadu_epi32( (__mmask16)(c), m ); }
+static inline void  wwi_stu_if ( int c, void * m, wwi_t x ) { _mm512_mask_storeu_epi32( m, (__mmask16)(c), x ); }
+
 /* Arithmetic operations */
 
 #define wwi_neg(x)           _mm512_sub_epi32( _mm512_setzero_si512(), (x) ) /* wwi( -x0,  -x1,  ... -xf  ) */
@@ -125,6 +128,7 @@ static inline wwi_t wwi_ror_vector( wwi_t a, wwi_t b ) {
 /* cn means bit n of c */
 
 #define wwi_if(c,x,y)          _mm512_mask_blend_epi32 ( (__mmask16)(c), (y), (x) )    /* wwi( c0? x0    :y0, ... ) */
+#define wwi_compress(c,x)      _mm512_maskz_compress_epi32( (__mmask16)(c), (x) )
 
 #define wwi_add_if(c,x,y,z)    _mm512_mask_add_epi32   ( (z), (__mmask16)(c), (x), (y) ) /* wwi( c0?(x0+y0):z0, ... ) */
 #define wwi_sub_if(c,x,y,z)    _mm512_mask_sub_epi32   ( (z), (__mmask16)(c), (x), (y) ) /* wwi( c0?(x0-y0):z0, ... ) */
@@ -169,6 +173,12 @@ static inline wwi_t wwi_ror_vector( wwi_t a, wwi_t b ) {
 
 #define wwi_pack_halves(x,imm0,y,imm1) _mm512_shuffle_i32x4( (x), (y), 68+10*(imm0)+160*(imm1) )
 #define wwi_pack_h0_h1(x,y)            _mm512_mask_blend_epi32( (__mmask16)0xFF00, (x), (y) )
+#define wwi_unpacklo(x,y)              _mm512_unpacklo_epi32( (x), (y) )
+#define wwi_unpackhi(x,y)              _mm512_unpackhi_epi32( (x), (y) )
+#define wwi_shuffle_even(x,y)          _mm512_castps_si512( _mm512_shuffle_ps( _mm512_castsi512_ps( (x) ), _mm512_castsi512_ps( (y) ), 0x88 ) )
+#define wwi_shuffle_odd(x,y)           _mm512_castps_si512( _mm512_shuffle_ps( _mm512_castsi512_ps( (x) ), _mm512_castsi512_ps( (y) ), 0xDD ) )
+#define wwi_to_vb(x)                   _mm512_cvtepi32_epi8( (x) )
+#define wwi_to_ws(x)                   _mm512_cvtepi32_epi16( (x) )
 
 /* wwi_slide(x,y,imm) treats as a x FIFO with the oldest / newest
    element at lane 0 / 15.  Returns the result of dequeing x imm times

@@ -58,6 +58,8 @@ wv_permute( wv_t x, int imm_i0, int imm_i1, int imm_i2, int imm_i3 ) {
 
 #define wv_zero() _mm256_setzero_si256()   /* Return [ 0UL 0UL 0UL 0UL ] */
 #define wv_one()  _mm256_set1_epi64x( 1L ) /* Return [ 1UL 1UL 1UL 1UL ] */
+#define wv_lo_vv(x)    _mm256_castsi256_si128( (x) )
+#define wv_zext_u64(x) _mm256_zextsi128_si256( _mm_cvtsi64_si128( (long)(x) ) )
 
 /* Memory operations */
 

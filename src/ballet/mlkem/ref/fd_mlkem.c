@@ -1,4 +1,4 @@
-#include "fd_mlkem_private.h"
+#include "../fd_mlkem_private.h"
 
 #if defined(FD_MLKEM_FORCE_REF)
 #include "fd_mlkem_ref.c"

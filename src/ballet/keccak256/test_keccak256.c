@@ -1,5 +1,8 @@
 #include "fd_keccak256.h"
 #include "fd_keccak256_test_vector.c"
+#if FD_HAS_AVX512
+#include "fd_keccak_f1600_avx512.h"
+#endif
 
 FD_STATIC_ASSERT( FD_KECCAK256_ALIGN    ==128UL, unit_test );
 FD_STATIC_ASSERT( FD_KECCAK256_FOOTPRINT==256UL, unit_test );
@@ -106,6 +109,55 @@ main( int     argc,
     float gbps = ((float)(8UL*(70UL+sz)*iter)) / ((float)dt);
     FD_LOG_NOTICE(( "~%.3f Gbps Ethernet equiv throughput / core (sz %4lu)", (double)gbps, sz ));
   }
+
+#if FD_HAS_AVX512
+  /* Verify shared AVX-512 Keccak-f[1600] x1/x2/x4/x8 against fd_keccak256_core */
+  {
+    ulong ref[ 8 ][ 25 ];
+    for( ulong l=0UL; l<8UL; l++ ) {
+      for( ulong i=0UL; i<25UL; i++ ) ref[ l ][ i ] = fd_rng_ulong( rng );
+    }
+
+    ulong s1[ 25 ];
+    fd_memcpy( s1, ref[ 0 ], sizeof(s1) );
+    fd_keccak_f1600_x1( s1 );
+
+    vv_t s2[ 25 ];
+    for( ulong i=0UL; i<25UL; i++ ) s2[ i ] = vv( ref[ 0 ][ i ], ref[ 1 ][ i ] );
+    fd_keccak_f1600_x2( s2 );
+
+    wv_t s4[ 25 ];
+    for( ulong i=0UL; i<25UL; i++ ) s4[ i ] = wv( ref[ 0 ][ i ], ref[ 1 ][ i ], ref[ 2 ][ i ], ref[ 3 ][ i ] );
+    fd_keccak_f1600_x4( s4 );
+
+    wwv_t s8[ 25 ];
+    for( ulong i=0UL; i<25UL; i++ ) {
+      s8[ i ] = wwv( ref[ 0 ][ i ], ref[ 1 ][ i ], ref[ 2 ][ i ], ref[ 3 ][ i ],
+                     ref[ 4 ][ i ], ref[ 5 ][ i ], ref[ 6 ][ i ], ref[ 7 ][ i ] );
+    }
+    fd_keccak_f1600_x8( s8 );
+
+    for( ulong l=0UL; l<8UL; l++ ) fd_keccak256_core( ref[ l ] );
+
+    FD_TEST( 0==memcmp( s1, ref[ 0 ], sizeof(s1) ) );
+    for( ulong l=0UL; l<2UL; l++ ) {
+      for( ulong i=0UL; i<25UL; i++ ) {
+        FD_TEST( FD_LOAD( ulong, (uchar const *)&s2[ i ] + 8UL*l )==ref[ l ][ i ] );
+      }
+    }
+    for( ulong l=0UL; l<4UL; l++ ) {
+      ulong got[ 25 ];
+      fd_keccak_x4_extract_state( got, s4, l );
+      FD_TEST( 0==memcmp( got, ref[ l ], sizeof(got) ) );
+    }
+    for( ulong l=0UL; l<8UL; l++ ) {
+      ulong got[ 25 ];
+      fd_keccak_x8_extract_state( got, s8, l );
+      FD_TEST( 0==memcmp( got, ref[ l ], sizeof(got) ) );
+    }
+    FD_LOG_NOTICE(( "AVX-512 Keccak-f[1600] x1/x2/x4/x8: pass" ));
+  }
+#endif
 
   fd_rng_delete( fd_rng_leave( rng ) );
   FD_LOG_NOTICE(( "pass" ));

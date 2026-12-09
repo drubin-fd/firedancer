@@ -1,4 +1,4 @@
-#include "fd_mlkem_private.h"
+#include "../fd_mlkem_private.h"
 
 /* FIPS 203 Appendix A: zeta^BitRev_7(i) mod 3329 for i in 0..127 */
 

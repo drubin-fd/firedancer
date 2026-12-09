@@ -1,7 +1,7 @@
 #include <stdint.h>
-#include "fd_mlkem_private.h"
-#include "fd_mlkem_tables.h"
-#include "../../third_party/s2n-bignum/include/s2n-bignum.h"
+#include "../fd_mlkem_private.h"
+#include "../fd_mlkem_tables.h"
+#include "../../../third_party/s2n-bignum/include/s2n-bignum.h"
 
 static inline void
 fd_mlkem_ntt( fd_mlkem_poly_t * p ) {

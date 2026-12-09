@@ -141,3 +141,18 @@ static inline void  wwb_st( uchar * p, wwb_t i ) { _mm512_store_si512( (__m512i 
 
 static inline wwb_t wwb_ldu( uchar const * p ) { return _mm512_loadu_si512( (__m512i const *)p ); }
 static inline void  wwb_stu( uchar * p, wwb_t i ) { _mm512_storeu_si512( (__m512i *)p, i ); }
+
+static inline wwb_t wwb_ldu_ifz( ulong m, void const * p ) { return _mm512_maskz_loadu_epi8( (__mmask64)m, p ); }
+static inline void  wwb_stu_if ( ulong m, void * p, wwb_t x ) { _mm512_mask_storeu_epi8( p, (__mmask64)m, x ); }
+
+/* Lane permutation operations */
+
+#define wwb_shuffle(x,idx) _mm512_shuffle_epi8( (x), (idx) )
+#define wwb_lo_wb(x)       _mm512_castsi512_si256( (x) )
+#define wwb_hi_wb(x)       _mm512_extracti64x4_epi64( (x), 1 )
+#define wwb_zext_vb(x)     _mm512_castsi128_si512( (x) )
+#if defined(__AVX512VBMI__)
+#define wwb_permute(p,x)          _mm512_permutexvar_epi8      ( (p), (x) )
+#define wwb_permute_ifz(c,p,x)    _mm512_maskz_permutexvar_epi8( (__mmask64)(c), (p), (x) )
+#define wwb_select(p,x,y)         _mm512_permutex2var_epi8     ( (x), (p), (y) )
+#endif

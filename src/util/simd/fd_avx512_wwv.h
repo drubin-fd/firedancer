@@ -54,6 +54,7 @@ static inline void  wwv_st( ulong * m, wwv_t x ) { _mm512_store_epi64( m, x ); }
 
 static inline wwv_t wwv_ldu( void const * m ) { return _mm512_loadu_epi64( m ); } /* wwv( m[0], m[1], ... m[7]) */
 static inline void  wwv_stu( void * m, wwv_t x ) { _mm512_storeu_epi64( m, x ); } /* does m[0] = x0, m[1] = x1, ... m[7] = x7 */
+static inline void  wwv_stu_if( int c, void * m, wwv_t x ) { _mm512_mask_storeu_epi64( m, (__mmask8)c, x ); }
 
 /* Arithmetic operations */
 
@@ -167,6 +168,10 @@ static inline wwv_t wwv_ror_vector( wwv_t a, wwv_t b ) {
 
 #define wwv_pack_halves(x,imm0,y,imm1) _mm512_shuffle_i64x2( (x), (y), 68+10*(imm0)+160*(imm1) )
 #define wwv_pack_h0_h1(x,y)            _mm512_mask_blend_epi64( (__mmask8)0xF0, (x), (y) )
+#define wwv_shuffle_128(x,y,imm)       _mm512_shuffle_i64x2( (x), (y), (imm) )
+#define wwv_unpacklo(x,y)              _mm512_unpacklo_epi64( (x), (y) )
+#define wwv_unpackhi(x,y)              _mm512_unpackhi_epi64( (x), (y) )
+#define wwv_zext_u64(x)                _mm512_zextsi128_si512( _mm_cvtsi64_si128( (long)(x) ) )
 
 /* wwv_madd52lo(a,b,c) returns LO64( a + LO52( LO52(b)*LO52(c) )
    wwv_madd52hi(a,b,c) returns LO64( a + HI52( LO52(b)*LO52(c) ) */

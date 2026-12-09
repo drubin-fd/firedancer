@@ -141,6 +141,7 @@ static inline wwu_t wwu_ror_vector( wwu_t a, wwu_t b ) {
 /* cn means bit n of c */
 
 #define wwu_if(c,x,y)          _mm512_mask_blend_epi32 ( (__mmask16)(c), (y), (x) )    /* wwu( c0? x0    :y0, ... ) */
+#define wwu_compress(c,x)      _mm512_maskz_compress_epi32( (__mmask16)(c), (x) )
 
 #define wwu_add_if(c,x,y,z)    _mm512_mask_add_epi32   ( (z), (__mmask16)(c), (x), (y) ) /* wwu( c0?(x0+y0):z0, ... ) */
 #define wwu_sub_if(c,x,y,z)    _mm512_mask_sub_epi32   ( (z), (__mmask16)(c), (x), (y) ) /* wwu( c0?(x0-y0):z0, ... ) */

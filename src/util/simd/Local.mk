@@ -24,7 +24,7 @@ $(call run-unit-test,test_avx_16x16)
 $(call run-unit-test,test_avx_32x8)
 endif
 
-$(call add-hdrs,fd_avx512.h fd_avx512_wwi.h fd_avx512_wwu.h fd_avx512_wwl.h fd_avx512_wwv.h)
+$(call add-hdrs,fd_avx512.h fd_avx512_wwi.h fd_avx512_wwu.h fd_avx512_wwl.h fd_avx512_wwv.h fd_avx512_wwb.h fd_avx512_wwh.h fd_avx512_wws.h)
 ifdef FD_HAS_AVX512
 $(call make-unit-test,test_avx512_16x32,test_avx512_16x32,fd_util)
 $(call make-unit-test,test_avx512_8x64,test_avx512_8x64,fd_util)

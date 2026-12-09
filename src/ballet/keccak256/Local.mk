@@ -1,5 +1,8 @@
 $(call add-hdrs,fd_keccak256.h)
 $(call add-objs,fd_keccak256,fd_ballet)
+ifdef FD_HAS_AVX512
+$(call add-asms,fd_keccak_f1600_avx512,fd_ballet)
+endif
 
 $(call make-unit-test,test_keccak256,test_keccak256,fd_ballet fd_util)
 $(call run-unit-test,test_keccak256)
